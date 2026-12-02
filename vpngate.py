@@ -61,6 +61,8 @@ DEFAULT_VPNGATE_MIRROR = ",".join(
 DEFAULT_OPTIMAL_API = (
     "https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top20.txt"
 )
+# 限制第三方优选 API 最多补充的端点数，让本地实测的 DEFAULT_EDGE_HOSTS 始终占入口池多数
+MAX_OPTIMAL_ENDPOINTS = 4
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -321,6 +323,7 @@ class Config:
     prev_data_url: str
     min_success_ratio: float
     max_residential_per_country: int
+    include_countries: tuple[str, ...] = ()
 
     @classmethod
     def load(cls) -> "Config":
@@ -333,6 +336,11 @@ class Config:
         edge_hosts = parse_edge_hosts(static_raw) if static_raw else []
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
+
+        raw_countries = os.environ.get("INCLUDE_COUNTRIES", "").strip()
+        include_countries = tuple(
+            dict.fromkeys(c.strip().upper() for c in raw_countries.split(",") if c.strip())
+        )
 
         nodes_url = derive_nodes_url()
         return cls(
@@ -353,6 +361,7 @@ class Config:
             prev_data_url=derive_prev_data_url(nodes_url),
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
             max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 0),
+            include_countries=include_countries,
         )
 
 
@@ -511,73 +520,118 @@ def fetch_previous_residential(
 
 
 def fetch_vpngate(
-    cfg: Config, session: requests.Session
+    cfg: Config, session: requests.Session | None = None
 ) -> tuple[list[Node], int, str, dict[tuple[str, int], int]]:
-    """合并抓取官方 API、官方网页与镜像源，并附带上一轮线上住宅节点做复测。"""
-    all_nodes: list[Node] = []
-    raw_count = 0
-    sources: list[str] = []
+    """并发合并抓取官方 API、官方网页、镜像源，并附带上一轮线上住宅节点做复测。"""
 
-    if cfg.vpngate_api:
+    def run_with_session(fn: Any) -> tuple[str | None, list[Node], int, dict[tuple[str, int], int], list[str]]:
+        if session is not None and not isinstance(session, requests.Session):
+            return fn(session)
+        with make_session(pool_size=2) as local_session:
+            return fn(local_session)
+
+    def fetch_api(
+        active: requests.Session,
+    ) -> tuple[str | None, list[Node], int, dict[tuple[str, int], int], list[str]]:
+        logs = [f"获取官方 API: {cfg.vpngate_api}"]
         try:
-            log("VPN GATE", f"获取官方 API: {cfg.vpngate_api}")
-            resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
+            resp = active.get(cfg.vpngate_api, timeout=cfg.http_timeout)
             resp.raise_for_status()
             rows = parse_csv(resp.text)
             if rows:
                 parsed = to_sstp_nodes(rows)
-                raw_count += len(rows)
-                all_nodes.extend(parsed)
-                sources.append("vpngate.net/api/iphone")
-                log("VPN GATE", f"官方 API 获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
-            else:
-                log("VPN GATE", "官方 API 返回 0 行数据")
+                logs.append(f"官方 API 获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
+                return "vpngate.net/api/iphone", parsed, len(rows), {}, logs
+            logs.append("官方 API 返回 0 行数据")
         except Exception as exc:  # noqa: BLE001 - 单源失败不影响其他源
-            log("VPN GATE", f"官方 API 获取失败: {exc}")
+            logs.append(f"官方 API 获取失败: {exc}")
+        return None, [], 0, {}, logs
 
-    if cfg.vpngate_web:
+    def fetch_web(
+        active: requests.Session,
+    ) -> tuple[str | None, list[Node], int, dict[tuple[str, int], int], list[str]]:
+        logs = [f"获取官方网页: {cfg.vpngate_web}"]
         try:
-            log("VPN GATE", f"获取官方网页: {cfg.vpngate_web}")
-            resp = session.get(cfg.vpngate_web, timeout=cfg.http_timeout)
+            resp = active.get(cfg.vpngate_web, timeout=cfg.http_timeout)
             resp.raise_for_status()
             web_nodes = parse_web_html(resp.text)
             if web_nodes:
-                raw_count += len(web_nodes)
-                all_nodes.extend(web_nodes)
-                sources.append("vpngate.net/en")
-                log("VPN GATE", f"官方网页提取 SSTP {len(web_nodes)} 个")
-            else:
-                log("VPN GATE", "官方网页未解析出 SSTP 节点")
+                logs.append(f"官方网页提取 SSTP {len(web_nodes)} 个")
+                return "vpngate.net/en", web_nodes, len(web_nodes), {}, logs
+            logs.append("官方网页未解析出 SSTP 节点")
         except Exception as exc:  # noqa: BLE001
-            log("VPN GATE", f"官方网页获取失败: {exc}")
+            logs.append(f"官方网页获取失败: {exc}")
+        return None, [], 0, {}, logs
 
     mirror_urls = [u.strip() for u in cfg.vpngate_mirror.split(",") if u.strip()]
+
+    def make_mirror_task(url: str, label: str, src_name: str):
+        def task(
+            active: requests.Session,
+        ) -> tuple[str | None, list[Node], int, dict[tuple[str, int], int], list[str]]:
+            logs = [f"获取{label}: {url}"]
+            try:
+                resp = active.get(url, timeout=cfg.http_timeout)
+                resp.raise_for_status()
+                text = resp.text
+                rows = parse_mirror_json(resp.json()) if text.lstrip().startswith(("[", "{")) else parse_csv(text)
+                if rows:
+                    parsed = to_sstp_nodes(rows)
+                    logs.append(f"{label}获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
+                    return src_name, parsed, len(rows), {}, logs
+                logs.append(f"{label}返回 0 行数据")
+            except Exception as exc:  # noqa: BLE001
+                logs.append(f"{label}获取失败: {exc}")
+            return None, [], 0, {}, logs
+
+        return task
+
+    def fetch_prev(
+        active: requests.Session,
+    ) -> tuple[str | None, list[Node], int, dict[tuple[str, int], int], list[str]]:
+        prev_nodes, prev_streaks = fetch_previous_residential(cfg, active)
+        src = "prev-residential" if prev_nodes else None
+        return src, prev_nodes, 0, prev_streaks, []
+
+    tasks = []
+    if cfg.vpngate_api:
+        tasks.append(fetch_api)
+    if cfg.vpngate_web:
+        tasks.append(fetch_web)
     for index, mirror_url in enumerate(mirror_urls, start=1):
         label = "镜像源" if len(mirror_urls) == 1 else f"镜像源 {index}"
         src_name = "github-mirror" if len(mirror_urls) == 1 else f"github-mirror-{index}"
-        try:
-            log("VPN GATE", f"获取{label}: {mirror_url}")
-            resp = session.get(mirror_url, timeout=cfg.http_timeout)
-            resp.raise_for_status()
-            text = resp.text
-            rows = parse_mirror_json(resp.json()) if text.lstrip().startswith(("[", "{")) else parse_csv(text)
-            if rows:
-                parsed = to_sstp_nodes(rows)
-                raw_count += len(rows)
-                all_nodes.extend(parsed)
+        tasks.append(make_mirror_task(mirror_url, label, src_name))
+    if cfg.prev_data_url:
+        tasks.append(fetch_prev)
+
+    all_nodes: list[Node] = []
+    raw_count = 0
+    sources: list[str] = []
+    prev_streaks: dict[tuple[str, int], int] = {}
+    has_prev = False
+
+    if tasks:
+        log("VPN GATE", f"并发抓取 {len(tasks)} 个数据源…")
+        if session is not None and not isinstance(session, requests.Session):
+            outcomes = [run_with_session(task) for task in tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                futures = [pool.submit(run_with_session, task) for task in tasks]
+                outcomes = [future.result() for future in futures]
+
+        for src_name, nodes_part, raw_delta, streaks_part, logs in outcomes:
+            for line in logs:
+                log("VPN GATE", line)
+            if src_name:
                 sources.append(src_name)
-                log("VPN GATE", f"{label}获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
-            else:
-                log("VPN GATE", f"{label}返回 0 行数据")
-        except Exception as exc:  # noqa: BLE001
-            log("VPN GATE", f"{label}获取失败: {exc}")
+            if src_name == "prev-residential":
+                has_prev = True
+                prev_streaks = streaks_part
+            raw_count += raw_delta
+            all_nodes.extend(nodes_part)
 
-    prev_nodes, prev_streaks = fetch_previous_residential(cfg, session)
-    if prev_nodes:
-        all_nodes.extend(prev_nodes)
-        sources.append("prev-residential")
-
-    if raw_count == 0 and not prev_nodes:
+    if raw_count == 0 and not has_prev:
         die("VPN GATE", "官方 API、网页与回退镜像均不可用，数据源完全失败")
     if not all_nodes:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
@@ -996,15 +1050,23 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
     api_endpoints = fetch_optimal_endpoints(cfg, session)
     combined: list[str] = []
     seen: set[str] = set()
-    for endpoint in list(cfg.edge_hosts) + api_endpoints:
+    for endpoint in cfg.edge_hosts:
         if endpoint and endpoint not in seen:
             seen.add(endpoint)
             combined.append(endpoint)
+    added_api = 0
+    for endpoint in api_endpoints:
+        if endpoint and endpoint not in seen:
+            if added_api >= MAX_OPTIMAL_ENDPOINTS:
+                break
+            seen.add(endpoint)
+            combined.append(endpoint)
+            added_api += 1
     if not combined:  # 双保险：静态池在 Config 里已兜底，这里再兜一次
         combined = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
     log(
         "EDGE POOL",
-        f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API {len(api_endpoints)} 个, 合并 {len(combined)} 个",
+        f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API 采纳 {added_api}/{len(api_endpoints)} 个, 合并 {len(combined)} 个",
     )
     return combined
 
@@ -1108,6 +1170,8 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         key=lambda kv: (-int(kv[1].get("residential") or 0), str(kv[1].get("code") or kv[0])),
     )
     for code, group in ordered:
+        if cfg.include_countries and code.upper() not in cfg.include_countries:
+            continue
         name = COUNTRY_ZH.get(code) or group.get("name") or code
         residential = sorted(
             (n for n in group["nodes"] if n.get("residential") == "residential"),

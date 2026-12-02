@@ -66,8 +66,9 @@ GitHub Actions (手动或 cron)
 | `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `0` | 每个国家/地区写入 `nodes.txt` 的住宅节点上限，`0` 表示不限制 |
+| `INCLUDE_COUNTRIES` | 空（全部国家） | 逗号分隔国家代码白名单（如 `JP,KR,US,TW,SG`），仅过滤写入 `nodes.txt` 的地区 |
 | `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置双栈优选池 | 自定义优选入口池，逗号分隔，可带端口，如 `a.com:443,[2a06:...]:443` |
-| `OPTIMAL_API` | `LancelotRar/best-cf-ips` Top20 | 优选 API；返回每行一个 `IP:端口` 或 IPv6，支持逗号分隔多个 |
+| `OPTIMAL_API` | `LancelotRar/best-cf-ips` Top20 | 优选 API（默认最多补充前 4 个非重复端点，确保静态入口占优） |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
 | `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 双镜像 | 节点数据源（`VPNGATE_MIRROR` 支持逗号分隔 JSON/CSV），设空可禁用 |
 | `PREV_DATA_URL` | 自动推导 | 上轮 `data.json` 地址，用于复测保留历史在线住宅节点；设为空可关闭 |

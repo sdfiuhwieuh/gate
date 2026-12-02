@@ -496,6 +496,69 @@ def test_default_edge_hosts_alternates_ipv4_and_ipv6():
     assert vpngate.DEFAULT_EDGE_HOSTS[3].startswith("[")
 
 
+def test_get_combined_edge_hosts_caps_optimal_api_and_keeps_static_first():
+    class DummyResp:
+        status_code = 200
+        text = "\n".join(
+            [
+                "a.example.com:443",
+                "10.0.0.1:443",
+                "10.0.0.2:443",
+                "10.0.0.3:443",
+                "10.0.0.4:443",
+                "10.0.0.5:443",
+                "10.0.0.6:443",
+            ]
+        )
+
+    class DummySession:
+        def get(self, url, timeout):
+            return DummyResp()
+
+    cfg = make_config(optimal_api="https://example.invalid/edges.txt")
+    combined = vpngate.get_combined_edge_hosts(cfg, DummySession())
+    assert combined == [
+        "a.example.com:443",
+        "b.example.com:443",
+        "10.0.0.1:443",
+        "10.0.0.2:443",
+        "10.0.0.3:443",
+        "10.0.0.4:443",
+    ]
+
+
+def test_build_nodes_text_filters_include_countries():
+    data = {
+        "countries": {
+            "JP": {"code": "JP", "name": "Japan", "residential": 1, "nodes": [
+                {"host": "jp.opengw.net", "port": 443, "residential": "residential", "latency_ms": 10},
+            ]},
+            "US": {"code": "US", "name": "United States", "residential": 1, "nodes": [
+                {"host": "us.opengw.net", "port": 443, "residential": "residential", "latency_ms": 20},
+            ]},
+            "RU": {"code": "RU", "name": "Russia", "residential": 1, "nodes": [
+                {"host": "ru.opengw.net", "port": 443, "residential": "residential", "latency_ms": 30},
+            ]},
+        }
+    }
+    filtered = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config(include_countries=("JP", "US")))
+    assert "jp.opengw.net:443" in filtered
+    assert "us.opengw.net:443" in filtered
+    assert "ru.opengw.net" not in filtered
+
+    unfiltered = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config())
+    assert "ru.opengw.net:443" in unfiltered
+
+
+def test_config_load_parses_include_countries(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "abc.workers.dev")
+    monkeypatch.setenv("INCLUDE_COUNTRIES", " jp , kr, ,JP ")
+    monkeypatch.delenv("EDGE_HOSTS", raising=False)
+    monkeypatch.delenv("HOSTS_ENTRY", raising=False)
+    cfg = vpngate.Config.load()
+    assert cfg.include_countries == ("JP", "KR")
+
+
 def test_atomic_write_text(tmp_path):
     target = tmp_path / "out" / "nodes.txt"
     vpngate.atomic_write_text(str(target), json.dumps({"ok": True}) + "\n")

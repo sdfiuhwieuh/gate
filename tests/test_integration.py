@@ -137,7 +137,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO"):
+    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "INCLUDE_COUNTRIES"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -334,6 +334,37 @@ def test_main_fails_fast_without_worker_config(server, monkeypatch, tmp_path):
 
     assert excinfo.value.code == 2
     assert not (tmp_path / "public").exists()
+
+
+def test_main_include_countries_filters_nodes_txt_but_keeps_full_data(server, monkeypatch, tmp_path):
+    tcp_jp = b64("proto tcp\nremote 203.0.113.40 443\n")
+    tcp_ru = b64("proto tcp\nremote 203.0.113.41 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"public-jp,203.0.113.40,1000,10,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_jp}",
+            f"public-ru,203.0.113.41,900,20,1000000,Russia,RU,1,1,1,1,2weeks,op,,{tcp_ru}",
+            "*",
+        ]
+    )
+
+    def payload_for(request_path: str) -> dict:
+        exit_ip = "198.51.100.40" if "public-jp" in request_path else "198.51.100.41"
+        return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": exit_ip}}
+
+    base = server(csv_body, payload_for)
+    prepare_env(monkeypatch, base, tmp_path / "public", INCLUDE_COUNTRIES="JP")
+
+    vpngate.main()
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert "public-jp.opengw.net:443" in nodes_text
+    assert "public-ru.opengw.net" not in nodes_text
+
+    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
+    assert "JP" in data["countries"]
+    assert "RU" in data["countries"]
 
 
 def test_derive_nodes_url_uses_github_repository(monkeypatch):

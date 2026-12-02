@@ -30,3 +30,7 @@ jobs:
 
       - name: Unit tests
         run: pytest
+
+      - name: Check frontend script syntax
+        run: |
+          python -c "import re, subprocess, sys; html = open('web/index.html', encoding='utf-8').read(); scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, re.S); assert len(scripts) == 1; sys.exit(subprocess.run(['node', '--input-type=commonjs', '--check'], input=scripts[0], text=True).returncode)"
