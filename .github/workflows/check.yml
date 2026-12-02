@@ -86,8 +86,11 @@ jobs:
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           MIN_SUCCESS_RATIO: '0'
-          INCLUDE_COUNTRIES: ${{ vars.INCLUDE_COUNTRIES || '' }}
+          INCLUDE_COUNTRIES: ${{ vars.INCLUDE_COUNTRIES || 'JP,KR,HK,SG,TW' }}
+          MAX_RESIDENTIAL_PER_COUNTRY: ${{ vars.MAX_RESIDENTIAL_PER_COUNTRY || '12' }}
+          MAX_LATENCY_MS: ${{ vars.MAX_LATENCY_MS || '4200' }}
           MIN_CLEAN_SCORE: ${{ vars.MIN_CLEAN_SCORE || '80' }}
+          OPTIMAL_API: ${{ vars.OPTIMAL_API || '' }}
         run: python vpngate.py
 
       - name: Ensure GitHub Pages is enabled

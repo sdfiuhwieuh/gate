@@ -673,12 +673,53 @@ def test_config_load_defaults_min_clean_score_80_and_local_mode(monkeypatch):
     monkeypatch.delenv("CHECK_WORKER", raising=False)
     monkeypatch.delenv("DOMAIN", raising=False)
     monkeypatch.delenv("MIN_CLEAN_SCORE", raising=False)
+    monkeypatch.delenv("MAX_LATENCY_MS", raising=False)
+    monkeypatch.delenv("OPTIMAL_API", raising=False)
     monkeypatch.setenv("CHECK_MODE", "local")
     cfg = vpngate.Config.load()
     assert cfg.check_mode == "local"
     assert cfg.worker_base == ""
     assert cfg.min_clean_score == 80
+    assert cfg.max_latency_ms == 4200
+    assert cfg.optimal_api == ""
     assert cfg.retry_443 is True
+
+
+def test_build_nodes_text_filters_max_latency_ms():
+    data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "Japan",
+                "residential": 3,
+                "nodes": [
+                    {"host": "fast.opengw.net", "port": 443, "residential": "residential", "latency_ms": 3100},
+                    {"host": "edge.opengw.net", "port": 443, "residential": "residential", "latency_ms": 4200},
+                    {"host": "slow.opengw.net", "port": 443, "residential": "residential", "latency_ms": 5800},
+                ],
+            }
+        }
+    }
+    capped = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config(max_latency_ms=4200))
+    assert "fast.opengw.net:443" in capped
+    assert "edge.opengw.net:443" in capped
+    assert "slow.opengw.net" not in capped
+
+    unlimited = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config(max_latency_ms=0))
+    assert "slow.opengw.net:443" in unlimited
+
+
+def test_node_sort_key_blends_200ms_bucket_and_ping():
+    nodes = [
+        {"host": "far.opengw.net", "port": 443, "residential": "residential", "latency_ms": 3020, "ping": 110, "streak": 2, "clean_score": 100},
+        {"host": "near.opengw.net", "port": 443, "residential": "residential", "latency_ms": 3150, "ping": 8, "streak": 2, "clean_score": 100},
+    ]
+    ordered = sorted(nodes, key=vpngate._node_sort_key)
+    assert [n["host"] for n in ordered] == ["near.opengw.net", "far.opengw.net"]
+
+
+def test_default_edge_hosts_removes_slow_a61a():
+    assert all("8926:a61a" not in h for h in vpngate.DEFAULT_EDGE_HOSTS)
 
 
 def test_atomic_write_text(tmp_path):

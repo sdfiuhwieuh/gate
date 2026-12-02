@@ -60,10 +60,9 @@ DEFAULT_VPNGATE_MIRROR = ",".join(
         "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
     )
 )
-DEFAULT_OPTIMAL_API = (
-    "https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top20.txt"
-)
-# 限制第三方优选 API 最多补充的端点数，让本地实测的 DEFAULT_EDGE_HOSTS 始终占入口池多数
+# 默认仅使用本地实测的静态双栈入口池；需要外接第三方 API 时通过 OPTIMAL_API 传入
+DEFAULT_OPTIMAL_API = ""
+# 若显式配置 OPTIMAL_API，最多采纳前 4 个非重复端点作补充，让本地实测池始终占入口多数
 MAX_OPTIMAL_ENDPOINTS = 4
 DEFAULT_IP_API_URL = (
     "http://ip-api.com/batch?fields=status,query,countryCode,isp,org,as,asname,mobile,proxy,hosting"
@@ -81,7 +80,6 @@ DEFAULT_EDGE_HOSTS = [
     "[2a06:98c1:3102:3a59:62:b7e4:2cc4:5646]:443",
     "[2a06:98c1:3102:3a59:2f:e6c7:4a28:738c]:443",
     "[2a06:98c1:310a:ea4b:761e:94a8:9ca8:6bb6]:443",
-    "[2a06:98c1:310b:cddd:9bbb:fab0:8926:a61a]:443",
     "[2a06:98c1:310e:ef69:23dc:3bde:74c2:ccaf]:443",
 ]
 
@@ -354,6 +352,7 @@ class Config:
     retry_443: bool = True
     min_prev_keep_ratio: float = 0.25
     local_check_script: str = DEFAULT_LOCAL_CHECK_SCRIPT
+    max_latency_ms: int = 0
 
     @classmethod
     def load(cls) -> "Config":
@@ -406,6 +405,7 @@ class Config:
             min_prev_keep_ratio=_env_float("MIN_PREV_KEEP_RATIO", 0.25, minimum=0.0),
             local_check_script=os.environ.get("LOCAL_CHECK_SCRIPT", DEFAULT_LOCAL_CHECK_SCRIPT).strip()
             or DEFAULT_LOCAL_CHECK_SCRIPT,
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 4200),
         )
 
 
@@ -1325,20 +1325,26 @@ def _display_path(path: str) -> str:
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
-    """排序权重：纯住宅优先，极净(clean>=80/未核验)优先，稳节点(streak>=2)置顶，低延迟与443优先。"""
+    """排序权重：纯住宅 > 极净(clean>=80/未核验) > 稳节点(streak>=2) > 200ms延迟档位与源站Ping > 443优先。"""
     streak = int(node.get("streak") or 0)
     clean = node.get("clean_score")
     clean_val = int(clean) if isinstance(clean, int) else -1
     is_clean = clean is None or clean_val >= 80
+    lat = node.get("latency_ms")
+    ping = node.get("ping")
     return (
         node.get("residential") != "residential",
         not is_clean,
         streak < 2,
-        node.get("latency_ms") is None,
-        node.get("latency_ms") or 0,
+        lat is None,
+        (int(lat) // 200) if lat is not None else 0,
+        ping is None,
+        (int(ping) // 50) if ping is not None else 0,
+        int(lat) if lat is not None else 0,
         -clean_val,
         -streak,
         int(node.get("port") or 0) != 443,
+        int(ping) if ping is not None else 0,
     )
 
 
@@ -1443,6 +1449,9 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
                 break
             clean = node.get("clean_score")
             if cfg.min_clean_score > 0 and isinstance(clean, int) and clean < cfg.min_clean_score:
+                continue
+            latency_ms = node.get("latency_ms")
+            if cfg.max_latency_ms > 0 and latency_ms is not None and int(latency_ms) > cfg.max_latency_ms:
                 continue
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:

@@ -160,6 +160,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("EDGE_HOSTS", "edge.example.com:443")
     monkeypatch.setenv("IP_API_URL", "")
     monkeypatch.setenv("MIN_CLEAN_SCORE", "0")
+    monkeypatch.setenv("MAX_LATENCY_MS", "0")
     monkeypatch.setenv("RETRY_443", "0")
     monkeypatch.setenv("MIN_PREV_KEEP_RATIO", "0")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
@@ -538,6 +539,38 @@ def test_main_auto_mode_falls_back_to_local_script_when_worker_errors(server, mo
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
     assert "public-vpn-1.opengw.net:443" in nodes_text
+
+
+def test_main_max_latency_ms_drops_slow_nodes_from_nodes_txt(server, monkeypatch, tmp_path):
+    cfg_fast = b64("proto tcp\nremote 203.0.113.70 443\n")
+    cfg_slow = b64("proto tcp\nremote 203.0.113.71 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"vpn-fast,203.0.113.70,1000,10,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg_fast}",
+            f"vpn-slow,203.0.113.71,900,20,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg_slow}",
+            "*",
+        ]
+    )
+
+    def payload_for(request_path: str) -> dict:
+        if "vpn-fast" in request_path:
+            return {**CHECK_OK, "responseTime": 2800, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.70"}}
+        return {**CHECK_OK, "responseTime": 5900, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.71"}}
+
+    base = server(csv_body, payload_for)
+    prepare_env(monkeypatch, base, tmp_path / "public")
+    monkeypatch.delenv("MAX_LATENCY_MS", raising=False)
+
+    vpngate.main()
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert "vpn-fast.opengw.net:443" in nodes_text
+    assert "vpn-slow.opengw.net" not in nodes_text
+
+    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
+    assert data["stats"]["residential_est"] == 2
 
 
 def test_derive_nodes_url_uses_github_repository(monkeypatch):
