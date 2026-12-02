@@ -139,6 +139,7 @@
       <input id="search" type="search" placeholder="搜索主机 / 国家 / 运营商，例如 japan、ntt" />
       <button data-filter="all" class="active">全部</button>
       <button data-filter="residential">住宅</button>
+      <button data-filter="clean">仅极净</button>
       <button data-filter="stable">稳节点 (稳×2+)</button>
       <button data-filter="datacenter">机房</button>
       <button data-filter="unknown">未识别</button>
@@ -212,6 +213,7 @@
           ['可用节点', s.success != null ? s.success : 0],
           ['国家/地区', s.countries != null ? s.countries : 0],
           ['住宅出口', s.residential_est != null ? s.residential_est : 0],
+          ['极净家宽', s.clean_residential != null ? s.clean_residential : 0],
           ['稳定住宅', s.stable_residential != null ? s.stable_residential : 0],
           ['机房出口', s.datacenter_est != null ? s.datacenter_est : 0],
           ['已检测', s.checked != null ? s.checked : 0],
@@ -229,7 +231,9 @@
       }
 
       function nodeMatches(node, country) {
-        if (state.filter === 'stable') {
+        if (state.filter === 'clean') {
+          if (node.residential !== 'residential' || node.clean_score == null || node.clean_score < 80) return false;
+        } else if (state.filter === 'stable') {
           if (node.residential !== 'residential' || (node.streak || 0) < 2) return false;
         } else if (state.filter !== 'all' && node.residential !== state.filter) {
           return false;
@@ -285,12 +289,19 @@
             var latency = n.latency_ms != null ? esc(n.latency_ms) + ' ms' : '—';
             var org = n.exit && n.exit.org ? esc(n.exit.org) : '';
             var exitCountry = n.exit && n.exit.country ? esc(n.exit.country) : '';
+            var cleanBadge = '';
+            if (n.residential === 'residential' && n.clean_score != null) {
+              cleanBadge = n.clean_score >= 80
+                ? '<span class="pill res">净 ' + esc(n.clean_score) + '</span>'
+                : '<span class="pill dc">污 ' + esc(n.clean_score) + '</span>';
+            }
             var streakBadge = (n.residential === 'residential' && (n.streak || 0) >= 2)
               ? '<span class="pill res">稳×' + esc(n.streak) + '</span>'
               : '';
             html += '<div class="node">' +
               '<span class="host">' + esc(n.host) + ':' + esc(n.port) + '</span>' +
               '<span class="pill ' + (n.residential === 'residential' ? 'res' : (n.residential === 'datacenter' ? 'dc' : '')) + '">' + kind + '</span>' +
+              cleanBadge +
               streakBadge +
               '<span class="muted">' + latency + '</span>' +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +

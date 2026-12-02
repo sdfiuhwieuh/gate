@@ -24,6 +24,15 @@ on:
         description: '单节点检测超时（秒）'
         required: false
         default: '25'
+      check_mode:
+        description: '检测模式（auto / worker / local）'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - worker
+          - local
 
 permissions:
   contents: read
@@ -57,20 +66,28 @@ jobs:
       - name: Validate worker secret
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
+          CHECK_MODE: ${{ github.event.inputs.check_mode || vars.CHECK_MODE || 'auto' }}
         run: |
-          if [ -z "${DOMAIN}" ]; then
-            echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
+          if [ "${CHECK_MODE}" = "worker" ] && [ -z "${DOMAIN}" ]; then
+            echo "::error::CHECK_MODE=worker 但未配置 DOMAIN。请新增 Secret DOMAIN，或把 CHECK_MODE 设为 auto/local 使用内置检测器。"
             exit 1
           fi
-          echo "检测域名已配置：${DOMAIN}"
+          if [ -n "${DOMAIN}" ]; then
+            echo "已配置检测 Worker Secret，检测模式：${CHECK_MODE}"
+          else
+            echo "未配置 DOMAIN，将按 ${CHECK_MODE} 模式使用内置 SSTP 检测器（sstp_check.mjs）"
+          fi
 
       - name: Run pipeline
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
+          CHECK_MODE: ${{ github.event.inputs.check_mode || vars.CHECK_MODE || 'auto' }}
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           MIN_SUCCESS_RATIO: '0'
+          INCLUDE_COUNTRIES: ${{ vars.INCLUDE_COUNTRIES || '' }}
+          MIN_CLEAN_SCORE: ${{ vars.MIN_CLEAN_SCORE || '80' }}
         run: python vpngate.py
 
       - name: Ensure GitHub Pages is enabled

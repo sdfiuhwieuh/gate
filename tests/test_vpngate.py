@@ -559,6 +559,128 @@ def test_config_load_parses_include_countries(monkeypatch):
     assert cfg.include_countries == ("JP", "KR")
 
 
+def test_classify_rejects_hosting_org_keywords():
+    assert vpngate.classify_network("NTT PC Communications, Inc.", False) == "datacenter"
+    assert vpngate.classify_network("ARTERIA Networks Corporation", False) == "datacenter"
+    assert vpngate.classify_network("GOOGLE LLC", False) == "residential"
+
+
+def test_enrich_exit_quality_scores_proxy_hosting_mobile_and_public_vpn():
+    class DummyResp:
+        status_code = 200
+
+        def json(self):
+            return [
+                {"status": "success", "query": "1.1.1.1", "proxy": False, "hosting": False, "mobile": False, "isp": "CTC", "org": "CTC", "as": "AS18126"},
+                {"status": "success", "query": "1.1.1.2", "proxy": True, "hosting": False, "mobile": False, "isp": "So-net", "org": "So-net", "as": "AS2527"},
+                {"status": "success", "query": "1.1.1.3", "proxy": False, "hosting": True, "mobile": False, "isp": "SomeCloud", "org": "SomeCloud", "as": "AS9999"},
+                {"status": "success", "query": "1.1.1.4", "proxy": False, "hosting": False, "mobile": False, "isp": "Home", "org": "Home", "as": "AS100"},
+                {"status": "success", "query": "1.1.1.5", "proxy": True, "hosting": False, "mobile": True, "isp": "CellNet", "org": "CellNet", "as": "AS200"},
+            ]
+
+    class DummySession:
+        def post(self, url, json, timeout):  # noqa: A002 - 参数名对齐 requests
+            return DummyResp()
+
+    available = [
+        {"host": "vpn1.opengw.net", "port": 443, "residential": "residential", "exit": {"ip": "1.1.1.1", "org": "CTC"}},
+        {"host": "vpn2.opengw.net", "port": 995, "residential": "residential", "exit": {"ip": "1.1.1.2", "org": "So-net"}},
+        {"host": "vpn3.opengw.net", "port": 443, "residential": "residential", "exit": {"ip": "1.1.1.3", "org": "SomeCloud"}},
+        {"host": "public-vpn-9.opengw.net", "port": 443, "residential": "residential", "exit": {"ip": "1.1.1.4", "org": "Home"}},
+        {"host": "vpn5.opengw.net", "port": 443, "residential": "residential", "exit": {"ip": "1.1.1.5", "org": "CellNet"}},
+    ]
+    cfg = make_config(ip_api_url="https://example.invalid/ip-api")
+    vpngate.enrich_exit_quality(available, DummySession(), cfg)
+
+    assert available[0]["clean_score"] == 100
+    assert available[1]["residential"] == "residential" and available[1]["clean_score"] == 65
+    assert available[2]["residential"] == "datacenter" and available[2]["clean_score"] == 0
+    assert available[3]["clean_score"] == 75
+    assert available[4]["clean_score"] == 80
+
+
+def test_enrich_exit_quality_fail_open_when_ip_api_errors():
+    class BrokenSession:
+        def post(self, url, json, timeout):  # noqa: A002
+            raise RuntimeError("network timeout")
+
+    available = [
+        {"host": "vpn1.opengw.net", "port": 443, "residential": "residential", "exit": {"ip": "1.1.1.1", "org": "NTT EAST"}},
+    ]
+    cfg = make_config(ip_api_url="https://example.invalid/ip-api", min_clean_score=80)
+    vpngate.enrich_exit_quality(available, BrokenSession(), cfg)
+    assert available[0]["clean_score"] is None
+    text = vpngate.build_nodes_text({"countries": {"JP": {"code": "JP", "name": "Japan", "residential": 1, "nodes": available}}}, ["e.example.com:443"], cfg)
+    assert "vpn1.opengw.net:443" in text
+
+
+def test_node_sort_key_and_min_clean_score_filter():
+    nodes = [
+        {"host": "dirty.opengw.net", "port": 443, "residential": "residential", "latency_ms": 15, "streak": 4, "clean_score": 65},
+        {"host": "clean.opengw.net", "port": 995, "residential": "residential", "latency_ms": 120, "streak": 1, "clean_score": 100},
+    ]
+    ordered = sorted(nodes, key=vpngate._node_sort_key)
+    assert [n["host"] for n in ordered] == ["clean.opengw.net", "dirty.opengw.net"]
+
+    data = {"countries": {"JP": {"code": "JP", "name": "Japan", "residential": 2, "nodes": nodes}}}
+    strict_text = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config(min_clean_score=80))
+    assert "clean.opengw.net:995" in strict_text
+    assert "dirty.opengw.net" not in strict_text
+
+    all_text = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config(min_clean_score=0))
+    assert "dirty.opengw.net:443" in all_text
+
+
+def test_collect_443_retry_nodes_selects_only_eligible_failed_non_443():
+    results = [
+        {"host": "prev.opengw.net", "port": 995, "success": False, "worker_error": False, "ping": 150},
+        {"host": "fast.opengw.net", "port": 1411, "success": False, "worker_error": False, "ping": 50},
+        {"host": "slow.opengw.net", "port": 1412, "success": False, "worker_error": False, "ping": 120},
+        {"host": "already443.opengw.net", "port": 1667, "success": False, "worker_error": False, "ping": 20},
+        {"host": "werr.opengw.net", "port": 995, "success": False, "worker_error": True, "ping": 10},
+    ]
+    known = {("already443.opengw.net", 443)}
+    retries = vpngate._collect_443_retry_nodes(results, known, {("prev.opengw.net", 995): 2})
+    assert [(n.host, n.port) for n in retries] == [
+        ("prev.opengw.net", 443),
+        ("fast.opengw.net", 443),
+    ]
+
+
+def test_check_via_local_parses_node_output(tmp_path):
+    script = tmp_path / "fake_check.mjs"
+    script.write_text(
+        "import fs from 'node:fs';\n"
+        "const input = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+        "const results = input.nodes.map(n => ({\n"
+        "  host: n.host, port: n.port, success: true, responseTime: 88, colo: null, error: null,\n"
+        "  exit: { ip: '198.51.100.7', country: 'Japan', country_code: 'JP', asn: { asn: 1234, name: 'KDDI' }, is_datacenter: false }\n"
+        "}));\n"
+        "process.stdout.write(JSON.stringify({ results }));\n",
+        encoding="utf-8",
+    )
+    cfg = make_config(check_mode="local", local_check_script=str(script))
+    nodes = [Node("vpn1.opengw.net", 443, "1.1.1.1", "Japan", "JP")]
+    results, timed_out = vpngate.check_via_local(nodes, cfg)
+    assert timed_out == 0
+    assert len(results) == 1
+    assert results[0]["success"] is True
+    assert results[0]["residential"] == "residential"
+    assert results[0]["latency_ms"] == 88
+
+
+def test_config_load_defaults_min_clean_score_80_and_local_mode(monkeypatch):
+    monkeypatch.delenv("CHECK_WORKER", raising=False)
+    monkeypatch.delenv("DOMAIN", raising=False)
+    monkeypatch.delenv("MIN_CLEAN_SCORE", raising=False)
+    monkeypatch.setenv("CHECK_MODE", "local")
+    cfg = vpngate.Config.load()
+    assert cfg.check_mode == "local"
+    assert cfg.worker_base == ""
+    assert cfg.min_clean_score == 80
+    assert cfg.retry_443 is True
+
+
 def test_atomic_write_text(tmp_path):
     target = tmp_path / "out" / "nodes.txt"
     vpngate.atomic_write_text(str(target), json.dumps({"ok": True}) + "\n")

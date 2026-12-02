@@ -23,6 +23,8 @@ import ipaddress
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -63,6 +65,10 @@ DEFAULT_OPTIMAL_API = (
 )
 # 限制第三方优选 API 最多补充的端点数，让本地实测的 DEFAULT_EDGE_HOSTS 始终占入口池多数
 MAX_OPTIMAL_ENDPOINTS = 4
+DEFAULT_IP_API_URL = (
+    "http://ip-api.com/batch?fields=status,query,countryCode,isp,org,as,asname,mobile,proxy,hosting"
+)
+DEFAULT_LOCAL_CHECK_SCRIPT = os.path.join(REPO_DIR, "sstp_check.mjs")
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -88,6 +94,13 @@ DATA_CENTER_ORG_KEYWORDS = [
 ACADEMIC_KEYWORDS = (
     "UNIVERSITY", "ACADEMIC", "TSUKUBA", "COLLEGE", "RESEARCH",
     "INSTITUTE OF", "POLYTECHNIC", "CAMPUS", "SINET", "SCHOOL",
+)
+
+# 实测漏网的企业专线 / VPS / 托管 ASN 关键字（单独校验，不破坏 DATA_CENTER_ORG_KEYWORDS 既有优先级约定）
+HOSTING_ORG_KEYWORDS = (
+    "NTT PC", "ARTERIA", "VECTANT", "SAKURA INTERNET", "CONOHA", "GMO INTERNET",
+    "XSERVER", "KAGOYA", "DATACENTER", "DATA CENTER", "HOSTING", "VPS",
+    "COLOCATION", "M247",
 )
 
 RESIDENTIAL_ORG_KEYWORDS = [
@@ -171,6 +184,17 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
     if value < minimum:
         raise ConfigError(f"{name} 不能小于 {minimum}，当前值：{value}")
     return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} 需要是布尔值（1/0/true/false），当前值：{raw!r}")
 
 
 def normalize_worker_base(raw: str) -> str:
@@ -324,11 +348,24 @@ class Config:
     min_success_ratio: float
     max_residential_per_country: int
     include_countries: tuple[str, ...] = ()
+    check_mode: str = "worker"
+    ip_api_url: str = ""
+    min_clean_score: int = 80
+    retry_443: bool = True
+    min_prev_keep_ratio: float = 0.25
+    local_check_script: str = DEFAULT_LOCAL_CHECK_SCRIPT
 
     @classmethod
     def load(cls) -> "Config":
+        check_mode = os.environ.get("CHECK_MODE", "worker").strip().lower() or "worker"
+        if check_mode not in ("worker", "local", "auto"):
+            raise ConfigError(f"CHECK_MODE 仅支持 worker / local / auto，当前值：{check_mode!r}")
+
         raw_worker = os.environ.get("CHECK_WORKER", "").strip() or os.environ.get("DOMAIN", "").strip()
-        worker_base = normalize_worker_base(raw_worker)
+        if check_mode == "worker" or raw_worker:
+            worker_base = normalize_worker_base(raw_worker)
+        else:
+            worker_base = ""
 
         static_raw = os.environ.get("HOSTS_ENTRY", "").strip()
         if not static_raw:
@@ -362,6 +399,13 @@ class Config:
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
             max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 0),
             include_countries=include_countries,
+            check_mode=check_mode,
+            ip_api_url=os.environ.get("IP_API_URL", DEFAULT_IP_API_URL).strip(),
+            min_clean_score=_env_int("MIN_CLEAN_SCORE", 80),
+            retry_443=_env_bool("RETRY_443", True),
+            min_prev_keep_ratio=_env_float("MIN_PREV_KEEP_RATIO", 0.25, minimum=0.0),
+            local_check_script=os.environ.get("LOCAL_CHECK_SCRIPT", DEFAULT_LOCAL_CHECK_SCRIPT).strip()
+            or DEFAULT_LOCAL_CHECK_SCRIPT,
         )
 
 
@@ -870,15 +914,21 @@ def prioritize(
     )
 
 
+def _is_hosting_org(org: str | None = None) -> bool:
+    """判断出口 ASN/ISP 名称是否命中实测漏网的企业/VPS/托管关键字。"""
+    upper_org = (org or "").upper()
+    return any(kw in upper_org for kw in HOSTING_ORG_KEYWORDS)
+
+
 # ---------------------------------------------------------------------------
-# 分类（排除学术/高校网，并以 Worker 的出口信息为准，缺失时看关键字）
+# 分类（排除学术/高校网与企业/VPS 托管网，其余以出口属性及关键字为准）
 # ---------------------------------------------------------------------------
 def classify_network(
     org: str | None,
     is_datacenter: bool | None,
     operator: str | None = None,
 ) -> str:
-    if _is_academic(org, operator):
+    if _is_academic(org, operator) or _is_hosting_org(org):
         return "datacenter"
     upper_org = (org or "").upper()
     if is_datacenter is True:
@@ -911,8 +961,42 @@ def _make_result_stub(node: Node, *, error: str | None = None) -> dict[str, Any]
             "error": error,
             "worker_error": False,
             "residential": "unknown",
+            "clean_score": None,
         }
     )
+    return result
+
+
+def _build_result_from_payload(node: Node, payload: dict[str, Any]) -> dict[str, Any]:
+    result = _make_result_stub(node)
+    success = bool(payload.get("success"))
+    result["success"] = success
+    result["status"] = "success" if success else "failed"
+    result["latency_ms"] = payload.get("responseTime")
+    result["colo"] = payload.get("colo")
+    result["error"] = None if success else (
+        payload.get("error") or payload.get("message") or "check failed"
+    )
+
+    exit_info = payload.get("exit") or {}
+    if success and exit_info:
+        asn = exit_info.get("asn") or {}
+        org = str(asn.get("org") or asn.get("name") or "")
+        result["exit"] = {
+            "ip": exit_info.get("ip"),
+            "country": exit_info.get("country"),
+            "country_code": exit_info.get("country_code"),
+            "city": exit_info.get("city"),
+            "continent": exit_info.get("continent"),
+            "asn": asn.get("asn"),
+            "org": org,
+            "is_datacenter": exit_info.get("is_datacenter"),
+        }
+        result["residential"] = classify_network(
+            org, exit_info.get("is_datacenter"), node.operator
+        )
+    elif success:
+        result["residential"] = "unknown"
     return result
 
 
@@ -930,37 +1014,7 @@ def check_one(
             result["error"] = f"HTTP {response.status_code}"
             result["worker_error"] = True
             return result
-
-        payload = response.json()
-        success = bool(payload.get("success"))
-        result["success"] = success
-        result["status"] = "success" if success else "failed"
-        result["latency_ms"] = payload.get("responseTime")
-        result["colo"] = payload.get("colo")
-        result["error"] = None if success else (
-            payload.get("error") or payload.get("message") or "check failed"
-        )
-
-        exit_info = payload.get("exit") or {}
-        if success and exit_info:
-            asn = exit_info.get("asn") or {}
-            org = str(asn.get("org") or asn.get("name") or "")
-            result["exit"] = {
-                "ip": exit_info.get("ip"),
-                "country": exit_info.get("country"),
-                "country_code": exit_info.get("country_code"),
-                "city": exit_info.get("city"),
-                "continent": exit_info.get("continent"),
-                "asn": asn.get("asn"),
-                "org": org,
-                "is_datacenter": exit_info.get("is_datacenter"),
-            }
-            result["residential"] = classify_network(
-                org, exit_info.get("is_datacenter"), node.operator
-            )
-        elif success:
-            result["residential"] = "unknown"
-        return result
+        return _build_result_from_payload(node, response.json())
     except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
         result["error"] = f"{type(exc).__name__}: {exc}"
         result["worker_error"] = True
@@ -972,7 +1026,7 @@ def check_all(
     session: requests.Session | None,
     cfg: Config,
 ) -> tuple[list[dict[str, Any]], int]:
-    """并发检测；返回 (结果列表, 因整体超时未完成的数量)。"""
+    """并发调用检测 Worker；返回 (结果列表, 因整体超时未完成的数量)。"""
     results: list[dict[str, Any]] = []
     deadline = time.monotonic() + cfg.deadline_s
     thread_local = threading.local()
@@ -1005,7 +1059,6 @@ def check_all(
     for future in pending:
         node = futures[future]
         if future.done() and not future.cancelled():
-            # 截止瞬间刚好完成的请求，结果依然有效，不要丢掉
             try:
                 results.append(future.result())
                 continue
@@ -1015,6 +1068,191 @@ def check_all(
         results.append(_make_result_stub(node, error="整体检测超时，未完成"))
         timed_out += 1
     return results, timed_out
+
+
+def check_via_local(nodes: list[Node], cfg: Config) -> tuple[list[dict[str, Any]], int]:
+    """调用本地零依赖 Node.js 脚本 sstp_check.mjs 直拨 SSTP+PPP 完成检测。"""
+    if not nodes:
+        return [], 0
+    node_bin = shutil.which("node") or (r"C:\Program Files\nodejs\node.exe" if os.name == "nt" else "node")
+    if not os.path.exists(cfg.local_check_script):
+        err = f"未找到本地检测脚本: {cfg.local_check_script}"
+        log("LOCAL CHECK", err)
+        return [_make_result_stub(n, error=err) for n in nodes], 0
+
+    payload = {
+        "nodes": [
+            {"host": n.host, "port": n.port, "username": "vpn", "password": "vpn"}
+            for n in nodes
+        ],
+        "concurrency": cfg.concurrency,
+        "timeoutMs": int(cfg.check_timeout * 1000),
+    }
+    try:
+        proc = subprocess.run(
+            [node_bin, cfg.local_check_script],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=max(10.0, cfg.deadline_s),
+        )
+    except FileNotFoundError:
+        err = "未找到 node 运行时（CHECK_MODE=local/auto 回退需要 Node.js >= 18）"
+        log("LOCAL CHECK", err)
+        return [_make_result_stub(n, error=err) for n in nodes], 0
+    except subprocess.TimeoutExpired:
+        log("LOCAL CHECK", f"本地检测器整体超时（{cfg.deadline_s:.0f}s）")
+        return [_make_result_stub(n, error="本地检测超时，未完成") for n in nodes], len(nodes)
+
+    if proc.returncode != 0:
+        err = f"本地检测器异常退出 (exit {proc.returncode}): {(proc.stderr or '')[-240:].strip()}"
+        log("LOCAL CHECK", err)
+        return [_make_result_stub(n, error=err) for n in nodes], 0
+
+    try:
+        raw_results = json.loads(proc.stdout)["results"]
+        by_key = {
+            (str(item["host"]).lower(), int(item["port"])): item
+            for item in raw_results
+            if isinstance(item, dict) and item.get("host")
+        }
+    except Exception as exc:  # noqa: BLE001
+        err = f"本地检测器输出解析失败: {type(exc).__name__}: {exc}"
+        log("LOCAL CHECK", err)
+        return [_make_result_stub(n, error=err) for n in nodes], 0
+
+    results = [
+        _build_result_from_payload(n, by_key[(n.host, n.port)])
+        if (n.host, n.port) in by_key
+        else _make_result_stub(n, error="本地检测器未返回该节点结果")
+        for n in nodes
+    ]
+    return results, 0
+
+
+def _collect_443_retry_nodes(
+    results: list[dict[str, Any]],
+    known_keys: set[tuple[str, int]],
+    prev_streaks: dict[tuple[str, int], int],
+    *,
+    max_retries: int = 40,
+) -> list[Node]:
+    """从失败的非 443 候选中挑出历史住宅或低 Ping 节点，补测同主机 :443。"""
+    retries: list[Node] = []
+    seen_hosts: set[str] = set()
+    for item in results:
+        if item.get("success") or item.get("worker_error"):
+            continue
+        host = str(item.get("host") or "").strip().lower()
+        port = int(item.get("port") or 0)
+        if not host or port == 443 or (host, 443) in known_keys or host in seen_hosts:
+            continue
+        ping = item.get("ping")
+        is_prev = (host, port) in prev_streaks
+        if not is_prev and (ping is None or ping > 80):
+            continue
+        seen_hosts.add(host)
+        retries.append(
+            Node(
+                host=host,
+                port=443,
+                ip=str(item.get("ip") or ""),
+                country=str(item.get("country") or ""),
+                country_code=str(item.get("country_code") or ""),
+                ping=ping if isinstance(ping, int) else None,
+                score=item.get("score") if isinstance(item.get("score"), int) else None,
+            )
+        )
+        if len(retries) >= max_retries:
+            break
+    return retries
+
+
+def _assess_node_quality(node: dict[str, Any], ipa_row: dict[str, Any] | None) -> None:
+    """结合 ip-api 批量风险标记、扩展托管关键词与主机名启发式计算 0-100 纯净分。"""
+    host = str(node.get("host") or "").lower()
+    exit_info = node.get("exit") or {}
+    org = str(exit_info.get("org") or "")
+
+    risk = 0
+    if host.startswith("public-vpn"):
+        risk += 25
+    if _is_hosting_org(org):
+        risk += 40
+
+    if ipa_row:
+        proxy = ipa_row.get("proxy") is True
+        hosting = ipa_row.get("hosting") is True
+        mobile = ipa_row.get("mobile") is True
+        ipa_text = " ".join(
+            str(ipa_row.get(k) or "") for k in ("isp", "org", "as", "asname")
+        )
+        exit_info["proxy"] = proxy
+        exit_info["hosting"] = hosting
+        exit_info["mobile"] = mobile
+
+        if hosting:
+            risk += 40
+        if proxy:
+            risk += 35
+        if _is_hosting_org(ipa_text):
+            risk += 40
+        if mobile and not hosting and not _is_hosting_org(ipa_text):
+            risk = max(0, risk - 15)
+        if (hosting and not mobile) or _is_hosting_org(ipa_text):
+            node["residential"] = "datacenter"
+
+    if node.get("residential") == "datacenter":
+        node["clean_score"] = 0
+    elif ipa_row is not None or risk > 0:
+        node["clean_score"] = max(0, min(100, 100 - risk))
+    else:
+        node["clean_score"] = None
+
+
+def enrich_exit_quality(
+    available: list[dict[str, Any]],
+    session: requests.Session | None,
+    cfg: Config,
+) -> None:
+    """批量调用 ip-api.com 查验可用节点出口风险并赋 clean_score（失败自动降级）。"""
+    ipa_map: dict[str, dict[str, Any]] = {}
+    unique_ips = list(
+        dict.fromkeys(
+            str((n.get("exit") or {}).get("ip") or "").strip()
+            for n in available
+            if str((n.get("exit") or {}).get("ip") or "").strip()
+        )
+    )
+    if cfg.ip_api_url and unique_ips and session is not None:
+        for start in range(0, len(unique_ips), 100):
+            batch = unique_ips[start : start + 100]
+            try:
+                resp = session.post(
+                    cfg.ip_api_url,
+                    json=[{"query": ip} for ip in batch],
+                    timeout=min(cfg.http_timeout, 15),
+                )
+                if resp.status_code != 200:
+                    log("RISK CHECK", f"ip-api 批量查询返回 HTTP {resp.status_code}，本批跳过")
+                    continue
+                for row in resp.json():
+                    if isinstance(row, dict) and row.get("status") == "success" and row.get("query"):
+                        ipa_map[str(row["query"])] = row
+            except Exception as exc:  # noqa: BLE001 - 外部风控库故障不影响主流程
+                log("RISK CHECK", f"ip-api 批量查询失败（自动降级）: {exc}")
+        if ipa_map:
+            flagged_proxy = sum(1 for r in ipa_map.values() if r.get("proxy") is True)
+            flagged_hosting = sum(1 for r in ipa_map.values() if r.get("hosting") is True)
+            log(
+                "RISK CHECK",
+                f"ip-api 已核验 {len(ipa_map)}/{len(unique_ips)} 个出口 IP（proxy 标脏 {flagged_proxy}, hosting {flagged_hosting}）",
+            )
+
+    for node in available:
+        exit_ip = str((node.get("exit") or {}).get("ip") or "").strip()
+        _assess_node_quality(node, ipa_map.get(exit_ip))
 
 
 # ---------------------------------------------------------------------------
@@ -1087,13 +1325,18 @@ def _display_path(path: str) -> str:
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
-    """排序权重：纯住宅优先，连胜稳节点（streak >= 2）置顶，延迟更低、连胜更长、443端口优先。"""
+    """排序权重：纯住宅优先，极净(clean>=80/未核验)优先，稳节点(streak>=2)置顶，低延迟与443优先。"""
     streak = int(node.get("streak") or 0)
+    clean = node.get("clean_score")
+    clean_val = int(clean) if isinstance(clean, int) else -1
+    is_clean = clean is None or clean_val >= 80
     return (
         node.get("residential") != "residential",
+        not is_clean,
         streak < 2,
         node.get("latency_ms") is None,
         node.get("latency_ms") or 0,
+        -clean_val,
         -streak,
         int(node.get("port") or 0) != 443,
     )
@@ -1107,8 +1350,18 @@ def build_outputs(
     duration_s: float,
     timed_out: int,
     prev_streaks: dict[tuple[str, int], int] | None = None,
+    session: requests.Session | None = None,
+    cfg: Config | None = None,
 ) -> dict[str, Any]:
     available = [r for r in results if r.get("success")]
+    if available:
+        if cfg is not None:
+            enrich_exit_quality(available, session, cfg)
+        else:
+            for item in available:
+                if item.get("clean_score") is None:
+                    _assess_node_quality(item, None)
+
     streaks = prev_streaks or {}
     countries: dict[str, dict[str, Any]] = {}
     for node in available:
@@ -1140,6 +1393,13 @@ def build_outputs(
         "timed_out": timed_out,
         "countries": len(countries),
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
+        "clean_residential": sum(
+            1
+            for n in available
+            if n.get("residential") == "residential"
+            and isinstance(n.get("clean_score"), int)
+            and n["clean_score"] >= 80
+        ),
         "stable_residential": sum(
             1
             for n in available
@@ -1181,6 +1441,9 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         for node in residential:
             if cfg.max_residential_per_country > 0 and counter >= cfg.max_residential_per_country:
                 break
+            clean = node.get("clean_score")
+            if cfg.min_clean_score > 0 and isinstance(clean, int) and clean < cfg.min_clean_score:
+                continue
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
@@ -1250,7 +1513,7 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| 可用 | {stats['success']} |\n",
         f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
         f"| 国家/地区 | {stats['countries']} |\n",
-        f"| 住宅 / 机房 / 未知 | {stats['residential_est']}（稳定 {stats.get('stable_residential', 0)}）/ {stats['datacenter_est']} / {stats['unknown_est']} |\n",
+        f"| 住宅 / 机房 / 未知 | {stats['residential_est']}（稳定 {stats.get('stable_residential', 0)} · 极净 {stats.get('clean_residential', 0)}）/ {stats['datacenter_est']} / {stats['unknown_est']} |\n",
         f"| 发布节点行数（纯住宅） | {nodes_count} |\n",
         f"| 用时 | {data['duration_s']}s |\n",
         f"| 数据源 | {data['source']} |\n",
@@ -1265,6 +1528,25 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         handle.write("".join(rows))
 
 
+def _run_checker(nodes: list[Node], cfg: Config) -> tuple[str, list[dict[str, Any]], int]:
+    """按 CHECK_MODE 选择 Worker 或本地 sstp_check.mjs 执行检测，支持 auto 回退。"""
+    if cfg.check_mode == "local" or (cfg.check_mode == "auto" and not cfg.worker_base):
+        log("LOCAL CHECK", f"使用内置 SSTP+PPP 检测器提交: {len(nodes)}")
+        return "local", *check_via_local(nodes, cfg)
+
+    log("CLOUDFLARE WORKER", f"提交检测: {len(nodes)}")
+    results, timed_out = check_all(nodes, None, cfg)
+    if (
+        cfg.check_mode == "auto"
+        and nodes
+        and not any(r.get("success") for r in results)
+        and all(r.get("worker_error") for r in results)
+    ):
+        log("LOCAL CHECK", "Cloudflare Worker 全部异常，auto 模式回退至内置 sstp_check.mjs")
+        return "local", *check_via_local(nodes, cfg)
+    return "worker", results, timed_out
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -1276,7 +1558,8 @@ def main() -> None:
         die("配置", str(exc))
 
     session = make_session(pool_size=cfg.concurrency)
-    log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
+    target_desc = f"{cfg.worker_base.rsplit('?', 1)[0]}?sstp=***" if cfg.worker_base else "内置 sstp_check.mjs"
+    log("CONFIG", f"模式 {cfg.check_mode}, 检测入口: {target_desc}, 最低纯净分: {cfg.min_clean_score}")
     log("CONFIG", f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s")
 
     sstp_nodes, raw_count, source, prev_streaks = fetch_vpngate(cfg, session)
@@ -1292,31 +1575,64 @@ def main() -> None:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
 
     log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 候选 {len(unique_nodes)}")
-    log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
 
     check_started = time.time()
-    results, timed_out = check_all(unique_nodes, None, cfg)
-    elapsed = time.time() - check_started
+    backend, results, timed_out = _run_checker(unique_nodes, cfg)
 
+    remaining_s = cfg.deadline_s - (time.time() - started)
+    if (
+        cfg.retry_443
+        and timed_out == 0
+        and any(r.get("success") for r in results)
+        and remaining_s >= cfg.check_timeout
+    ):
+        retry_nodes = _collect_443_retry_nodes(
+            results, {(n.host, n.port) for n in deduped}, prev_streaks
+        )
+        if retry_nodes:
+            log("PORT 443 RETRY", f"对 {len(retry_nodes)} 个失败历史/低延迟非 443 节点补测 :443")
+            retry_results, retry_to = (
+                check_via_local(retry_nodes, cfg)
+                if backend == "local"
+                else check_all(retry_nodes, None, cfg)
+            )
+            results.extend(retry_results)
+            timed_out += retry_to
+            retry_ok = sum(1 for r in retry_results if r.get("success"))
+            log("PORT 443 RETRY", f":443 补测可用 {retry_ok}/{len(retry_nodes)} 个")
+
+    elapsed = time.time() - check_started
     success = [r for r in results if r.get("success")]
     failed = [r for r in results if not r.get("success")]
     worker_errors = [r for r in failed if r.get("worker_error")]
+    section_name = "LOCAL CHECK" if backend == "local" else "CLOUDFLARE WORKER"
 
-    log("CLOUDFLARE WORKER", f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
+    log(section_name, f"成功 {len(success)}, 失败 {len(failed)}（异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
 
-    if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
+    if results and not success and len(worker_errors) == len(results):
         die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
 
-    if unique_nodes and not success:
+    if results and not success:
         die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
 
-    ratio = len(success) / len(unique_nodes) if unique_nodes else 0.0
+    ratio = len(success) / len(results) if results else 0.0
     if cfg.min_success_ratio > 0 and ratio < cfg.min_success_ratio:
         die(
             "RESULT",
             f"成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}，"
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
+
+    if cfg.min_prev_keep_ratio > 0 and len(prev_streaks) >= 20:
+        prev_hosts = {host for host, _ in prev_streaks}
+        kept = len({str(r.get("host") or "") for r in success if str(r.get("host") or "") in prev_hosts})
+        keep_ratio = kept / len(prev_hosts)
+        if keep_ratio < cfg.min_prev_keep_ratio:
+            die(
+                "RESULT",
+                f"历史住宅留存率 {keep_ratio:.1%}（{kept}/{len(prev_hosts)}）低于阈值 "
+                f"{cfg.min_prev_keep_ratio:.1%}，疑为检测端/Runner 异常，本次不发布（保留上一次产物）",
+            )
 
     data = build_outputs(
         results=results,
@@ -1326,6 +1642,8 @@ def main() -> None:
         duration_s=time.time() - started,
         timed_out=timed_out,
         prev_streaks=prev_streaks,
+        session=session,
+        cfg=cfg,
     )
 
     edge_hosts = get_combined_edge_hosts(cfg, session)
@@ -1335,7 +1653,11 @@ def main() -> None:
 
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts, nodes_text)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
-    log("RESULT", f"可用节点 {data['stats']['success']}（住宅 {data['stats']['residential_est']}）, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
+    log(
+        "RESULT",
+        f"可用节点 {data['stats']['success']}（住宅 {data['stats']['residential_est']}，极净 {data['stats']['clean_residential']}）, "
+        f"国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行",
+    )
     log("WEBSITE", f"生成 {_display_path(data_path)}")
     log("WEBSITE", f"生成 {_display_path(html_path)}")
     log("WEBSITE", f"生成 {_display_path(nodes_path)}")

@@ -72,6 +72,7 @@ def build_handler(
     mirror_body: str = "",
     mirror_csv_body: str = "",
     prev_data: dict | None = None,
+    ipa_handler=None,
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 - http.server 接口
@@ -88,7 +89,17 @@ def build_handler(
                 body, ctype = json.dumps(prev_data).encode("utf-8"), "application/json"
             elif path == "/check":
                 body_payload = payload(self.path) if callable(payload) else payload
-                body, ctype = json.dumps(body_payload).encode("utf-8"), "application/json"
+                if isinstance(body_payload, tuple) and len(body_payload) == 2:
+                    status_code, body_payload = body_payload
+                else:
+                    status_code = 200
+                body = json.dumps(body_payload).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -98,6 +109,22 @@ def build_handler(
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):  # noqa: N802 - http.server 接口
+            path = urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length") or 0)
+            req_body = self.rfile.read(length).decode("utf-8") if length else "[]"
+            if path == "/ip-api" and ipa_handler is not None:
+                rows = ipa_handler(json.loads(req_body))
+                body = json.dumps(rows).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
 
         def log_message(self, *args):  # noqa: A003 - 静默
             pass
@@ -127,9 +154,14 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("VPNGATE_MIRROR", "")
     monkeypatch.setenv("PREV_DATA_URL", "")
     monkeypatch.setenv("CHECK_WORKER", f"{base}/check?sstp=vpn:vpn@")
+    monkeypatch.setenv("CHECK_MODE", "worker")
     monkeypatch.setenv("PUBLIC_DIR", str(public_dir))
     monkeypatch.setenv("OPTIMAL_API", "")
     monkeypatch.setenv("EDGE_HOSTS", "edge.example.com:443")
+    monkeypatch.setenv("IP_API_URL", "")
+    monkeypatch.setenv("MIN_CLEAN_SCORE", "0")
+    monkeypatch.setenv("RETRY_443", "0")
+    monkeypatch.setenv("MIN_PREV_KEEP_RATIO", "0")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
     monkeypatch.setenv("CHECK_TIMEOUT", "5")
     monkeypatch.setenv("CHECK_DEADLINE", "60")
@@ -137,7 +169,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "INCLUDE_COUNTRIES"):
+    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "INCLUDE_COUNTRIES", "LOCAL_CHECK_SCRIPT"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -365,6 +397,147 @@ def test_main_include_countries_filters_nodes_txt_but_keeps_full_data(server, mo
     data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
     assert "JP" in data["countries"]
     assert "RU" in data["countries"]
+
+
+def test_main_default_min_clean_score_filters_proxy_public_vpn_and_hosting(server, monkeypatch, tmp_path):
+    cfg1 = b64("proto tcp\nremote 203.0.113.51 443\n")
+    cfg2 = b64("proto tcp\nremote 203.0.113.52 995\n")
+    cfg3 = b64("proto tcp\nremote 203.0.113.53 443\n")
+    cfg4 = b64("proto tcp\nremote 203.0.113.54 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"vpn-clean,203.0.113.51,1000,10,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg1}",
+            f"vpn-dirty,203.0.113.52,900,15,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg2}",
+            f"public-vpn-8,203.0.113.53,800,20,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg3}",
+            f"vpn-nttpc,203.0.113.54,700,25,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg4}",
+            "*",
+        ]
+    )
+
+    def payload_for(request_path: str) -> dict:
+        if "vpn-clean" in request_path:
+            return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.51", "asn": {"asn": 1, "org": "NTT EAST"}}}
+        if "vpn-dirty" in request_path:
+            return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.52", "asn": {"asn": 2, "org": "So-net"}}}
+        if "public-vpn-8" in request_path:
+            return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.53", "asn": {"asn": 3, "org": "KDDI"}}}
+        return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.54", "asn": {"asn": 2514, "org": "NTT PC Communications, Inc."}}}
+
+    def ipa_handler(items):
+        return [
+            {
+                "status": "success",
+                "query": item["query"],
+                "proxy": item["query"] == "198.51.100.52",
+                "hosting": False,
+                "mobile": False,
+                "isp": "ISP",
+                "org": "ORG",
+                "as": "AS",
+            }
+            for item in items
+        ]
+
+    base = server(csv_body, payload_for, ipa_handler=ipa_handler)
+    prepare_env(monkeypatch, base, tmp_path / "public", IP_API_URL=f"{base}/ip-api")
+    monkeypatch.delenv("MIN_CLEAN_SCORE", raising=False)
+
+    vpngate.main()
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert nodes_text.strip() == "edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@vpn-clean.opengw.net:443"
+    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
+    assert data["stats"]["clean_residential"] == 1
+    assert data["stats"]["residential_est"] == 3
+    assert data["stats"]["datacenter_est"] == 1
+
+
+def test_main_443_fallback_recovers_failed_high_port_node(server, monkeypatch, tmp_path):
+    cfg_high = b64("proto tcp\nremote 203.0.113.60 1667\n")
+    cfg_live = b64("proto tcp\nremote 203.0.113.61 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"vpn-high,203.0.113.60,1000,25,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg_high}",
+            f"vpn-live,203.0.113.61,900,30,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg_live}",
+            "*",
+        ]
+    )
+
+    def payload_for(request_path: str) -> dict:
+        if "vpn-high" in request_path and "%3A1667" in request_path:
+            return CHECK_FAIL
+        exit_ip = "198.51.100.60" if "vpn-high" in request_path else "198.51.100.61"
+        return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": exit_ip}}
+
+    base = server(csv_body, payload_for)
+    prepare_env(monkeypatch, base, tmp_path / "public")
+    monkeypatch.delenv("RETRY_443", raising=False)
+
+    vpngate.main()
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert "vpn-high.opengw.net:443" in nodes_text
+    assert "vpn-live.opengw.net:443" in nodes_text
+
+
+def test_main_refuses_publish_when_prev_keep_ratio_below_threshold(server, monkeypatch, tmp_path):
+    prev_data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "Japan",
+                "nodes": [
+                    {"host": f"prev{i}.opengw.net", "port": 443, "residential": "residential", "ping": 20}
+                    for i in range(20)
+                ],
+            }
+        }
+    }
+
+    def payload_for(request_path: str) -> dict:
+        return CHECK_OK if "prev0.opengw.net" in request_path else CHECK_FAIL
+
+    public_dir = tmp_path / "public"
+    base = server(make_csv(), payload_for, prev_data=prev_data)
+    prepare_env(monkeypatch, base, public_dir, PREV_DATA_URL=f"{base}/prev.json")
+    monkeypatch.delenv("MIN_PREV_KEEP_RATIO", raising=False)
+
+    with pytest.raises(SystemExit) as excinfo:
+        vpngate.main()
+
+    assert excinfo.value.code == 2
+    assert not (public_dir / "nodes.txt").exists()
+
+
+def test_main_auto_mode_falls_back_to_local_script_when_worker_errors(server, monkeypatch, tmp_path):
+    script = tmp_path / "fake_sstp.mjs"
+    script.write_text(
+        "import fs from 'node:fs';\n"
+        "const input = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+        "const results = input.nodes.map(n => ({\n"
+        "  host: n.host, port: n.port, success: true, responseTime: 77, colo: null, error: null,\n"
+        "  exit: { ip: '198.51.100.77', country: 'Japan', country_code: 'JP', asn: { asn: 1234, name: 'KDDI' }, is_datacenter: false }\n"
+        "}));\n"
+        "process.stdout.write(JSON.stringify({ results }));\n",
+        encoding="utf-8",
+    )
+    base = server(make_csv(), (500, {"error": "worker exploded"}))
+    prepare_env(
+        monkeypatch,
+        base,
+        tmp_path / "public",
+        CHECK_MODE="auto",
+        LOCAL_CHECK_SCRIPT=str(script),
+    )
+
+    vpngate.main()
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert "public-vpn-1.opengw.net:443" in nodes_text
 
 
 def test_derive_nodes_url_uses_github_repository(monkeypatch):

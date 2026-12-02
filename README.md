@@ -58,13 +58,18 @@ GitHub Actions (手动或 cron)
 
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流可由 Secret `DOMAIN` 自动补全 |
-| `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
+| `CHECK_MODE` | `worker`（工作流默认 `auto`）| 检测模式：`worker`（Cloudflare Worker）、`local`（内置 `sstp_check.mjs`）、`auto`（优先 Worker，异常或未配 `DOMAIN` 时回退本地）|
+| `CHECK_WORKER` | `worker` 模式必需 | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流可由 Secret `DOMAIN` 自动补全 |
+| `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host（`auto`/`local` 模式下可留空）|
 | `CHECK_CONCURRENCY` | `32` | 并发检测数，建议 16–32 |
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时立即停止排队任务并按失败处理 |
-| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取 |
+| `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按历史稳节点与 Ping 优先排列 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
+| `MIN_PREV_KEEP_RATIO` | `0.25` | 上轮历史住宅 ≥ 20 个时要求至少保留的比例，防止 Runner/检测端异常覆盖线上订阅；`0` 关闭 |
+| `MIN_CLEAN_SCORE` | `80` | 写入 `nodes.txt` 的最低纯净分（0–100，默认 `80` 自动剔除 `ip-api` 标 `proxy:true` 脏代理与 `public-vpn` 降权节点）；`0` 不拦截 |
+| `RETRY_443` | `1` | 对失败的历史住宅/低 Ping 非 443 节点补测 `:443`（最多 40 个），设为 `0` 关闭 |
+| `IP_API_URL` | `ip-api.com/batch` | 出口风险批量查验地址（每批 100 IP，异常自动降级跳过）；设空可关闭 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `0` | 每个国家/地区写入 `nodes.txt` 的住宅节点上限，`0` 表示不限制 |
 | `INCLUDE_COUNTRIES` | 空（全部国家） | 逗号分隔国家代码白名单（如 `JP,KR,US,TW,SG`），仅过滤写入 `nodes.txt` 的地区 |
 | `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置双栈优选池 | 自定义优选入口池，逗号分隔，可带端口，如 `a.com:443,[2a06:...]:443` |
