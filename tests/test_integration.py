@@ -66,10 +66,11 @@ CHECK_DC_ONLY = {
 
 def build_handler(
     csv_body: str,
-    payload: dict,
+    payload,
     *,
     web_body: str = "",
     mirror_body: str = "",
+    mirror_csv_body: str = "",
     prev_data: dict | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
@@ -81,10 +82,13 @@ def build_handler(
                 body, ctype = web_body.encode("utf-8"), "text/html; charset=utf-8"
             elif path == "/mirror" and mirror_body:
                 body, ctype = mirror_body.encode("utf-8"), "application/json"
+            elif path == "/mirror.csv" and mirror_csv_body:
+                body, ctype = mirror_csv_body.encode("utf-8"), "text/plain; charset=utf-8"
             elif path == "/prev.json" and prev_data is not None:
                 body, ctype = json.dumps(prev_data).encode("utf-8"), "application/json"
             elif path == "/check":
-                body, ctype = json.dumps(payload).encode("utf-8"), "application/json"
+                body_payload = payload(self.path) if callable(payload) else payload
+                body, ctype = json.dumps(body_payload).encode("utf-8"), "application/json"
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -105,7 +109,7 @@ def build_handler(
 def server():
     servers: list[HTTPServer] = []
 
-    def start(csv_body: str, payload: dict, **routes) -> str:
+    def start(csv_body: str, payload, **routes) -> str:
         httpd = HTTPServer(("127.0.0.1", 0), build_handler(csv_body, payload, **routes))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         servers.append(httpd)
@@ -189,6 +193,10 @@ def test_main_merges_api_web_mirror_and_prev_residential(server, monkeypatch, tm
             }
         ]
     )
+    tcp_csvm = b64("proto tcp\nremote 198.51.100.4 443\n")
+    mirror_csv_body = "\n".join(
+        ["*", HEADER, f"public-csvm,198.51.100.4,700,25,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_csvm}", "*"]
+    )
     prev_data = {
         "countries": {
             "US": {
@@ -201,13 +209,32 @@ def test_main_merges_api_web_mirror_and_prev_residential(server, monkeypatch, tm
             }
         }
     }
-    base = server(make_csv(), CHECK_OK, web_body=web_html, mirror_body=mirror_json, prev_data=prev_data)
+
+    def payload_for(request_path: str) -> dict:
+        ip_map = {
+            "public-vpn-1.opengw.net": "198.51.100.10",
+            "vpn-web.opengw.net": "198.51.100.11",
+            "vpn-mirror.opengw.net": "198.51.100.12",
+            "public-csvm.opengw.net": "198.51.100.13",
+            "vpn-prev.opengw.net": "198.51.100.14",
+        }
+        exit_ip = next((ip for host, ip in ip_map.items() if host in request_path), "198.51.100.99")
+        return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": exit_ip}}
+
+    base = server(
+        make_csv(),
+        payload_for,
+        web_body=web_html,
+        mirror_body=mirror_json,
+        mirror_csv_body=mirror_csv_body,
+        prev_data=prev_data,
+    )
     prepare_env(
         monkeypatch,
         base,
         tmp_path / "public",
         VPNGATE_WEB=f"{base}/web",
-        VPNGATE_MIRROR=f"{base}/mirror",
+        VPNGATE_MIRROR=f"{base}/mirror,{base}/mirror.csv",
         PREV_DATA_URL=f"{base}/prev.json",
     )
 
@@ -217,6 +244,7 @@ def test_main_merges_api_web_mirror_and_prev_residential(server, monkeypatch, tm
     assert "public-vpn-1.opengw.net:443" in nodes_text
     assert "vpn-web.opengw.net:995" in nodes_text
     assert "vpn-mirror.opengw.net:443" in nodes_text
+    assert "public-csvm.opengw.net:443" in nodes_text
     assert "美国-住宅-稳-01$sstp://vpn:vpn@vpn-prev.opengw.net:1443" in nodes_text
     assert "vpn-prev-dc.opengw.net" not in nodes_text
 
@@ -245,6 +273,29 @@ def test_main_excludes_academic_operator_from_nodes_txt(server, monkeypatch, tmp
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
     assert "public-home.opengw.net:443" in nodes_text
     assert "public-acad.opengw.net" not in nodes_text
+    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
+    assert data["stats"]["checked"] == 1
+
+
+def test_main_dedupes_same_exit_ip_in_nodes_txt(server, monkeypatch, tmp_path):
+    tcp_a = b64("proto tcp\nremote 203.0.113.30 995\n")
+    tcp_b = b64("proto tcp\nremote 203.0.113.31 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"public-a,203.0.113.30,1000,10,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_a}",
+            f"public-b,203.0.113.31,900,20,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_b}",
+            "*",
+        ]
+    )
+    base = server(csv_body, CHECK_OK)
+    prepare_env(monkeypatch, base, tmp_path / "public")
+
+    vpngate.main()
+
+    lines = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8").strip().splitlines()
+    assert lines == ["edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-b.opengw.net:443"]
 
 
 def test_main_refuses_to_publish_when_zero_residential(server, monkeypatch, tmp_path):

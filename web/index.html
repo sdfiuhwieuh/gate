@@ -139,6 +139,7 @@
       <input id="search" type="search" placeholder="搜索主机 / 国家 / 运营商，例如 japan、ntt" />
       <button data-filter="all" class="active">全部</button>
       <button data-filter="residential">住宅</button>
+      <button data-filter="stable">稳节点 (稳×2+)</button>
       <button data-filter="datacenter">机房</button>
       <button data-filter="unknown">未识别</button>
       <button id="copy-all">复制全部链接</button>
@@ -228,7 +229,11 @@
       }
 
       function nodeMatches(node, country) {
-        if (state.filter !== 'all' && node.residential !== state.filter) return false;
+        if (state.filter === 'stable') {
+          if (node.residential !== 'residential' || (node.streak || 0) < 2) return false;
+        } else if (state.filter !== 'all' && node.residential !== state.filter) {
+          return false;
+        }
         if (!state.keyword) return true;
         var text = [
           node.host, node.port, country.code, country.name,
@@ -242,19 +247,27 @@
         var d = state.data;
         var list = document.getElementById('list');
         if (!d) return;
-        var groups = Object.keys(d.countries || {}).map(function (key) {
-          return d.countries[key];
-        }).sort(function (a, b) { return (b.count || 0) - (a.count || 0); });
-
-        var html = '';
+        var entries = [];
         var visibleLinks = [];
         var allCount = 0;
-        groups.forEach(function (g) {
+        Object.keys(d.countries || {}).forEach(function (key) {
+          var g = d.countries[key];
           var rawNodes = g.nodes || [];
           allCount += rawNodes.length;
           var nodes = rawNodes.filter(function (n) { return nodeMatches(n, g); });
           if (!nodes.length) return;
           var resCount = nodes.filter(function (n) { return n.residential === 'residential'; }).length;
+          entries.push({ group: g, nodes: nodes, resCount: resCount });
+        });
+        entries.sort(function (a, b) {
+          return (b.resCount - a.resCount) || (b.nodes.length - a.nodes.length);
+        });
+
+        var html = '';
+        entries.forEach(function (entry) {
+          var g = entry.group;
+          var nodes = entry.nodes;
+          var resCount = entry.resCount;
           var dcCount = nodes.filter(function (n) { return n.residential === 'datacenter'; }).length;
           var name = g.name || g.code || '未知';
           html += '<section class="country"><div class="country-head">' +

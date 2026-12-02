@@ -69,7 +69,7 @@ GitHub Actions (手动或 cron)
 | `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置双栈优选池 | 自定义优选入口池，逗号分隔，可带端口，如 `a.com:443,[2a06:...]:443` |
 | `OPTIMAL_API` | `LancelotRar/best-cf-ips` Top20 | 优选 API；返回每行一个 `IP:端口` 或 IPv6，支持逗号分隔多个 |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
-| `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 镜像 | 节点数据源，设为空字符串可单独禁用 |
+| `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 双镜像 | 节点数据源（`VPNGATE_MIRROR` 支持逗号分隔 JSON/CSV），设空可禁用 |
 | `PREV_DATA_URL` | 自动推导 | 上轮 `data.json` 地址，用于复测保留历史在线住宅节点；设为空可关闭 |
 | `NODES_URL` | 自动推导 | 仅用于日志展示与推导 `PREV_DATA_URL`；默认按 `GITHUB_REPOSITORY` 推导 |
 

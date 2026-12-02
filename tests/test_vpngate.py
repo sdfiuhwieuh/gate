@@ -436,6 +436,66 @@ def test_fetch_previous_residential_extracts_only_residential():
     assert streaks == {("res.opengw.net", 443): 1, ("steady.opengw.net", 995): 3}
 
 
+def test_prioritize_puts_steady_and_prev_residential_first():
+    nodes = [
+        Node("new-fast.opengw.net", 443, "1.1.1.1", "Japan", "JP", ping=5, score=999),
+        Node("prev-once.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=60, score=100),
+        Node("prev-steady.opengw.net", 995, "1.1.1.3", "Japan", "JP", ping=120, score=50),
+    ]
+    ordered = vpngate.prioritize(
+        nodes,
+        prev_streaks={("prev-once.opengw.net", 443): 1, ("prev-steady.opengw.net", 995): 3},
+    )
+    assert [n.host for n in ordered] == [
+        "prev-steady.opengw.net",
+        "prev-once.opengw.net",
+        "new-fast.opengw.net",
+    ]
+
+
+def test_build_nodes_text_dedupes_same_exit_ip_and_prefers_443():
+    data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "日本",
+                "residential": 3,
+                "nodes": [
+                    {
+                        "host": "dup-highport.opengw.net", "port": 995,
+                        "residential": "residential", "latency_ms": 40, "streak": 2,
+                        "exit": {"ip": "198.51.100.7"},
+                    },
+                    {
+                        "host": "dup-443.opengw.net", "port": 443,
+                        "residential": "residential", "latency_ms": 40, "streak": 2,
+                        "exit": {"ip": "198.51.100.7"},
+                    },
+                    {
+                        "host": "distinct.opengw.net", "port": 443,
+                        "residential": "residential", "latency_ms": 80, "streak": 1,
+                        "exit": {"ip": "198.51.100.8"},
+                    },
+                ],
+            }
+        }
+    }
+    cfg = make_config(max_residential_per_country=2)
+    text = vpngate.build_nodes_text(data, ["e.example.com:443"], cfg)
+    lines = text.strip().splitlines()
+    assert lines == [
+        "e.example.com:443#日本-住宅-稳-01$sstp://vpn:vpn@dup-443.opengw.net:443",
+        "e.example.com:443#日本-住宅-02$sstp://vpn:vpn@distinct.opengw.net:443",
+    ]
+
+
+def test_default_edge_hosts_alternates_ipv4_and_ipv6():
+    assert not vpngate.DEFAULT_EDGE_HOSTS[0].startswith("[")
+    assert vpngate.DEFAULT_EDGE_HOSTS[1].startswith("[")
+    assert not vpngate.DEFAULT_EDGE_HOSTS[2].startswith("[")
+    assert vpngate.DEFAULT_EDGE_HOSTS[3].startswith("[")
+
+
 def test_atomic_write_text(tmp_path):
     target = tmp_path / "out" / "nodes.txt"
     vpngate.atomic_write_text(str(target), json.dumps({"ok": True}) + "\n")

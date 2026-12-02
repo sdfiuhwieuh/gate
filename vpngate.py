@@ -52,8 +52,11 @@ SCHEMA_VERSION = 1
 # VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
 DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
 DEFAULT_VPNGATE_WEB = "https://www.vpngate.net/en/"
-DEFAULT_VPNGATE_MIRROR = (
-    "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
+DEFAULT_VPNGATE_MIRROR = ",".join(
+    (
+        "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
+        "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+    )
 )
 DEFAULT_OPTIMAL_API = (
     "https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top20.txt"
@@ -62,16 +65,16 @@ DEFAULT_OPTIMAL_API = (
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
-# 静态优选入口池（可用 EDGE_HOSTS 整体覆盖；默认含实测 54–56ms 新加坡双栈兜底）
+# 静态优选入口池（可用 EDGE_HOSTS 整体覆盖；IPv4/IPv6 交替兜底实测 54–56ms 新加坡节点）
 DEFAULT_EDGE_HOSTS = [
+    "172.64.145.198:443",
     "[2a06:98c1:3108:1:d0b:1f8b:50be:7815]:443",
+    "172.64.155.7:443",
     "[2a06:98c1:3102:3a59:62:b7e4:2cc4:5646]:443",
     "[2a06:98c1:3102:3a59:2f:e6c7:4a28:738c]:443",
     "[2a06:98c1:310a:ea4b:761e:94a8:9ca8:6bb6]:443",
     "[2a06:98c1:310b:cddd:9bbb:fab0:8926:a61a]:443",
     "[2a06:98c1:310e:ef69:23dc:3bde:74c2:ccaf]:443",
-    "172.64.145.198:443",
-    "172.64.155.7:443",
 ]
 
 DATA_CENTER_ORG_KEYWORDS = [
@@ -548,22 +551,26 @@ def fetch_vpngate(
         except Exception as exc:  # noqa: BLE001
             log("VPN GATE", f"官方网页获取失败: {exc}")
 
-    if cfg.vpngate_mirror:
+    mirror_urls = [u.strip() for u in cfg.vpngate_mirror.split(",") if u.strip()]
+    for index, mirror_url in enumerate(mirror_urls, start=1):
+        label = "镜像源" if len(mirror_urls) == 1 else f"镜像源 {index}"
+        src_name = "github-mirror" if len(mirror_urls) == 1 else f"github-mirror-{index}"
         try:
-            log("VPN GATE", f"获取镜像源: {cfg.vpngate_mirror}")
-            resp = session.get(cfg.vpngate_mirror, timeout=cfg.http_timeout)
+            log("VPN GATE", f"获取{label}: {mirror_url}")
+            resp = session.get(mirror_url, timeout=cfg.http_timeout)
             resp.raise_for_status()
-            rows = parse_mirror_json(resp.json())
+            text = resp.text
+            rows = parse_mirror_json(resp.json()) if text.lstrip().startswith(("[", "{")) else parse_csv(text)
             if rows:
                 parsed = to_sstp_nodes(rows)
                 raw_count += len(rows)
                 all_nodes.extend(parsed)
-                sources.append("github-mirror")
-                log("VPN GATE", f"镜像源获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
+                sources.append(src_name)
+                log("VPN GATE", f"{label}获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
             else:
-                log("VPN GATE", "镜像源返回 0 行数据")
+                log("VPN GATE", f"{label}返回 0 行数据")
         except Exception as exc:  # noqa: BLE001
-            log("VPN GATE", f"镜像源获取失败: {exc}")
+            log("VPN GATE", f"{label}获取失败: {exc}")
 
     prev_nodes, prev_streaks = fetch_previous_residential(cfg, session)
     if prev_nodes:
@@ -782,11 +789,30 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
     return unique
 
 
-def prioritize(nodes: list[Node]) -> list[Node]:
-    """按 Ping 升序、Score 降序预排序，让抽样先测质量更好的节点。"""
+def _is_academic(org: str | None = None, operator: str | None = None) -> bool:
+    """判断出口组织或源站 Operator 是否属于高校/科研/学术网络。"""
+    upper_org = (org or "").upper()
+    upper_op = (operator or "").upper()
+    return any(kw in upper_org or kw in upper_op for kw in ACADEMIC_KEYWORDS)
+
+
+def prioritize(
+    nodes: list[Node],
+    prev_streaks: dict[tuple[str, int], int] | None = None,
+) -> list[Node]:
+    """优先排布历史稳节点（streak >= 2）及上轮存活住宅，再按 Ping 升序、Score 降序排序。"""
+    streaks = prev_streaks or {}
     return sorted(
         nodes,
-        key=lambda n: (n.ping is None, n.ping or 0, -(n.score or 0), n.host),
+        key=lambda n: (
+            streaks.get((n.host, n.port), 0) < 2,
+            streaks.get((n.host, n.port), 0) == 0,
+            n.ping is None,
+            n.ping or 0,
+            -streaks.get((n.host, n.port), 0),
+            -(n.score or 0),
+            n.host,
+        ),
     )
 
 
@@ -798,10 +824,9 @@ def classify_network(
     is_datacenter: bool | None,
     operator: str | None = None,
 ) -> str:
-    upper_org = (org or "").upper()
-    upper_op = (operator or "").upper()
-    if any(kw in upper_org or kw in upper_op for kw in ACADEMIC_KEYWORDS):
+    if _is_academic(org, operator):
         return "datacenter"
+    upper_org = (org or "").upper()
     if is_datacenter is True:
         return "datacenter"
     if is_datacenter is False:
@@ -1000,7 +1025,7 @@ def _display_path(path: str) -> str:
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
-    """排序权重：纯住宅优先，连胜稳节点（streak >= 2）置顶，延迟更低优先，连胜更长优先。"""
+    """排序权重：纯住宅优先，连胜稳节点（streak >= 2）置顶，延迟更低、连胜更长、443端口优先。"""
     streak = int(node.get("streak") or 0)
     return (
         node.get("residential") != "residential",
@@ -1008,6 +1033,7 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
         node.get("latency_ms") is None,
         node.get("latency_ms") or 0,
         -streak,
+        int(node.get("port") or 0) != 443,
     )
 
 
@@ -1075,6 +1101,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
     lines: list[str] = []
     seen_links: set[str] = set()
+    seen_exit_ips: set[str] = set()
     index = 0
     ordered = sorted(
         data["countries"].items(),
@@ -1086,17 +1113,19 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             (n for n in group["nodes"] if n.get("residential") == "residential"),
             key=_node_sort_key,
         )
-        chosen = (
-            residential[: cfg.max_residential_per_country]
-            if cfg.max_residential_per_country > 0
-            else residential
-        )
         counter = 0
-        for node in chosen:
+        for node in residential:
+            if cfg.max_residential_per_country > 0 and counter >= cfg.max_residential_per_country:
+                break
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
+            exit_ip = str((node.get("exit") or {}).get("ip") or "").strip()
+            if exit_ip and exit_ip in seen_exit_ips:
+                continue
             seen_links.add(link)
+            if exit_ip:
+                seen_exit_ips.add(exit_ip)
             counter += 1
             entry = edge_hosts[index % len(edge_hosts)]
             index += 1
@@ -1188,11 +1217,17 @@ def main() -> None:
 
     sstp_nodes, raw_count, source, prev_streaks = fetch_vpngate(cfg, session)
     sstp_count = len(sstp_nodes)
-    unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    deduped = dedupe_nodes(sstp_nodes)
+    filtered = [n for n in deduped if not _is_academic(operator=n.operator)]
+    skipped_academic = len(deduped) - len(filtered)
+    if skipped_academic:
+        log("VPN GATE", f"源站预过滤学术网节点 {skipped_academic} 个")
+
+    unique_nodes = prioritize(filtered, prev_streaks)
     if cfg.max_check_nodes > 0:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
 
-    log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 去重后 {len(unique_nodes)}")
+    log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 候选 {len(unique_nodes)}")
     log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
 
     check_started = time.time()
