@@ -9,23 +9,22 @@
 ## 特性
 
 - 只用 VPN Gate 的 TCP 节点（VPN Gate 的 TCP 端口即 SSTP 端口），并发检测
+- 多源合并抓取（官方 API + 官方网页 + 镜像）+ 自动复用上轮在线住宅节点复测扩容
 - Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟
-- 检测结果自动按国家/地区归类，住宅出口优先
-- 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`）
-- 源站失败自动回退镜像；检测整体失败时**拒绝发布**，不会用空结果覆盖你上一份订阅
-- 所有配置走环境变量 / GitHub Secret，不写死域名
+- `nodes.txt` 订阅**仅输出纯住宅节点**（默认不限每国数量），网页仪表盘展示全部检测明细
+- 默认集成实测低延迟双栈入口池；检测整体失败或 0 住宅可用时**拒绝发布**，不会覆盖上一份订阅
+- 所有配置走环境变量 / GitHub Secret，不写死且不在公开产物中暴露 Worker 域名
 
 ## 架构
 
 ```
 GitHub Actions (手动或 cron)
         │
-        ├─ 抓取 VPN Gate API（失败回退 GitHub 镜像）
-        ├─ 解析 OpenVPN 配置 → 只保留 proto tcp → 得到 SSTP 候选
-        ├─ 去重 + 按 Ping 预排序 +（可选）截断
+        ├─ 合并抓取 VPN Gate API + 官方网页 + GitHub 镜像 + 上轮在线住宅节点
+        ├─ 解析 OpenVPN / 网页 SSTP Hostname → 去重 + 按 Ping 预排序
         ├─ 并发请求 Cloudflare Worker: /check?sstp=vpn:vpn@host:port
-        ├─ 合并静态优选域名 + 优选 API 端点
-        └─ 生成 public/{data.json,index.html,nodes.txt}
+        ├─ 合并静态双栈优选入口 + 优选 API 端点
+        └─ 生成 public/{data.json,index.html,nodes.txt（纯住宅）}
                     │
                     └─ GitHub Pages → nodes.txt 作为 edgetunnel 的「自定义优选 IP」
 ```
@@ -35,23 +34,17 @@ GitHub Actions (手动或 cron)
 1. **Fork** 本仓库。
 2. 打开 `Settings → Secrets and variables → Actions`，新增 Secret：
    - Name：`DOMAIN`
-   - Secret：你的检测 Worker 主机名，**只填 host**，例如 `abc.workers.dev` 或 `check.example.com`
-   - 不需要写 `https://`、不需要写 `/check`，工作流会自动拼成 `https://<DOMAIN>/check?sstp=vpn:vpn@`
+   - Secret：你的检测 Worker 主机名，例如 `abc.workers.dev` 或 `check.example.com`
 3. 打开 `Settings → Pages`，把 **Source** 选成 **GitHub Actions**（工作流通常也会自动开启，失败时按此手动配置）。
-4. 打开 `Actions → VPN Gate Node Check → Run workflow`，跑完即可访问：
+4. 若你保留了定时任务且为 Fork 仓库，请先去 `Actions → VPN Gate Node Check` 点一次 **Enable workflow** 激活调度。
+5. 点击 **Run workflow** 跑完即可访问：
    - 订阅：`https://<你的用户名>.github.io/<仓库名>/nodes.txt`
    - 仪表盘：`https://<你的用户名>.github.io/<仓库名>/`
-5. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
+6. 把订阅地址填入 edgetunnel 后台的「自定义优选 IP / 订阅」中。
 
-## 自动更新（可选）
+## 自动更新
 
-模板默认**不配置定时任务**，避免给你的仓库带来意外消耗。需要自动更新时，在 `.github/workflows/check.yml` 里取消注释：
-
-```yaml
-on:
-  schedule:
-    - cron: '*/30 * * * *'
-```
+`.github/workflows/check.yml` 已配置每 30 分钟自动执行一次（`*/30 * * * *`），Fork 仓库需先在 Actions 页面手动启用一次工作流才会按 cron 调度。
 
 注意事项：
 
@@ -65,45 +58,44 @@ on:
 
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出 |
+| `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流可由 Secret `DOMAIN` 自动补全 |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
 | `CHECK_CONCURRENCY` | `32` | 并发检测数，建议 16–32 |
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
-| `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
+| `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时立即停止排队任务并按失败处理 |
 | `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按 Ping 从低到高取 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
-| `MAX_RESIDENTIAL_PER_COUNTRY` | `20` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
-| `MAX_DATACENTER_PER_COUNTRY` | `10` | 每个国家/地区写入 nodes.txt 的机房节点上限 |
-| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置池 | 自定义优选域名池，逗号分隔，可带端口，如 `a.com:443,b.com:8443` |
-| `OPTIMAL_API` | `https://cf.090227.xyz/ct?ips=6&port=443` | 优选 API；返回每行一个 `IP:端口` 或 IPv6，支持逗号分隔多个 |
+| `MAX_RESIDENTIAL_PER_COUNTRY` | `0` | 每个国家/地区写入 `nodes.txt` 的住宅节点上限，`0` 表示不限制 |
+| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置双栈优选池 | 自定义优选入口池，逗号分隔，可带端口，如 `a.com:443,[2a06:...]:443` |
+| `OPTIMAL_API` | `LancelotRar/best-cf-ips` Top20 | 优选 API；返回每行一个 `IP:端口` 或 IPv6，支持逗号分隔多个 |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
-| `VPNGATE_API` / `VPNGATE_MIRROR` | 官方 API / 内置镜像 | 数据源，一般不用改 |
-| `NODES_URL` | 自动推导 | 仅用于日志展示；默认按 `GITHUB_REPOSITORY` 推导 |
+| `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 镜像 | 节点数据源，设为空字符串可单独禁用 |
+| `PREV_DATA_URL` | 自动推导 | 上轮 `data.json` 地址，用于复测保留历史在线住宅节点；设为空可关闭 |
+| `NODES_URL` | 自动推导 | 仅用于日志展示与推导 `PREV_DATA_URL`；默认按 `GITHUB_REPOSITORY` 推导 |
 
 ## 产物说明
 
 ### `nodes.txt`
 
-每行一个 edgetunnel 可识别的条目：
+每行一个 edgetunnel 可识别的纯住宅条目：
 
 ```
 入口域名:端口#国家-住宅-01$sstp://vpn:vpn@节点域名:端口
 ```
 
+- 仅写入判定为住宅（`residential`）的可用节点，机房与未识别节点不入订阅
 - 备注中的 `#`、`$` 会被剔除，避免破坏行格式
-- 每个国家/地区有数量上限（见上表），避免订阅过大
 - 同一链接不会重复出现
 
 ### `data.json`（schema_version = 1）
 
-下面只截取 1 个国家/1 个节点做示例，真实文件包含全部检测结果。
+下面只截取 1 个国家/1 个节点做示例，真实文件包含全部检测结果（已移除 `worker_host` 字段，避免在公开页面暴露 Worker 域名）。
 
 ```json
 {
   "schema_version": 1,
   "generated_at": "2026-01-01 00:00:00 UTC",
-  "source": "vpngate.net/api/iphone",
-  "worker_host": "abc.workers.dev",
+  "source": "vpngate.net/api/iphone + vpngate.net/en + github-mirror",
   "duration_s": 68.2,
   "stats": {
     "raw_nodes": 95, "sstp_nodes": 87, "checked": 87,
@@ -177,9 +169,9 @@ A：主要依据 Worker 返回的出口 ASN 与 `is_datacenter` 标记（来自�
 
 ## 已知限制
 
-- VPN Gate 官方 API 只提供约 100 个节点，TCP(SSTP) 约 80–90 个，覆盖量受源站限制。
-- VPN Gate 没有 HTTPS 接口，只能走 `http://`，部分网络环境可能访问不了。
-- 「`proto tcp` 即 SSTP」是基于 VPN Gate 行为推断的近似：官方 API 没有 SSTP 字段，TCP 端口即 SSTP 监听端口。
+- VPN Gate 官方 API 与网页单次各自只提供约 100 个抽样节点，因此已通过多源合并 + 上轮线上住宅复测来扩大覆盖面。
+- VPN Gate 官方 API 仅提供 `http://`（网页版走 `https://`），部分网络环境可能需要代理才能访问源站。
+- 「`proto tcp` 即 SSTP」是基于 VPN Gate 行为推断的近似：官方 API 没有 SSTP 字段，TCP 端口即 SSTP 监听端口（网页版直接读取 `SSTP Hostname`）。
 - 检测依赖第三方 Worker 与 IP 库，结果不代表节点长期稳定。
 
 ## 免责声明
@@ -188,4 +180,4 @@ A：主要依据 Worker 返回的出口 ASN 与 `is_datacenter` 标记（来自�
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=hezhanleiok/gate&type=Date)](https://star-history.com/#hezhanleiok/gate&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=sdfiuhwieuh/gate&type=Date)](https://star-history.com/#sdfiuhwieuh/gate&Date)

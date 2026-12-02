@@ -2,12 +2,12 @@
 """VPN Gate SSTP 节点检测流水线（模板仓库）。
 
 流程:
-  1. 抓取 VPN Gate 原始节点（官方 API，失败回退 GitHub 镜像）
-  2. 只保留带 TCP 入口的 SSTP 节点（VPN Gate 的 TCP 端口即 SSTP 端口）
+  1. 多源合并抓取 VPN Gate 原始节点（官方 API + 官方网页 + GitHub 镜像 + 上轮在线住宅续期）
+  2. 只保留带 TCP/SSTP 入口的节点
   3. 去重 → 按 Ping 预排序 →（可选）截断
-  4. 并发调用检测 Worker
-  5. 合并静态优选域名与优选 API 端点
-  6. 生成 public/data.json + public/index.html + public/nodes.txt
+  4. 并发调用检测 Worker 实测可用性与出口属性
+  5. 合并静态优选入口与优选 API 端点
+  6. 生成 public/data.json + public/index.html + public/nodes.txt（订阅仅含纯住宅）
 
 配置全部来自环境变量。模板仓库约定：用户只需在仓库里配置 Secret `DOMAIN`，
 工作流会拼出检测地址；本地运行时可以直接设置 CHECK_WORKER。
@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import base64
 import csv
+import html
 import io
+import ipaddress
 import json
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -48,30 +51,27 @@ SCHEMA_VERSION = 1
 
 # VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
 DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
+DEFAULT_VPNGATE_WEB = "https://www.vpngate.net/en/"
 DEFAULT_VPNGATE_MIRROR = (
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
 )
-DEFAULT_OPTIMAL_API = "https://cf.090227.xyz/ct?ips=6&port=443"
+DEFAULT_OPTIMAL_API = (
+    "https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top20.txt"
+)
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
-# 静态优选域名池（可用 EDGE_HOSTS 整体覆盖）
+# 静态优选入口池（可用 EDGE_HOSTS 整体覆盖；默认含实测 54–56ms 新加坡双栈兜底）
 DEFAULT_EDGE_HOSTS = [
-    "saas.sin.fan:443",
-    "www.mfyx.cn:443",
-    "cf.nyanya.moe:443",
-    "cf.877774.xyz:443",
-    "cdn.204910.best:443",
-    "cdn.ctn32.us.kg:443",
-    "p.etime.vip:443",
-    "cmcc.vvvv.ee:443",
-    "cfsaas.080112.xyz:443",
-    "cdn.aneko.ink:443",
-    "hk.cf.3666888.xyz:443",
-    "best.hzample.kdns.fr:443",
-    "ctsg.cfyx.aliyun.20237737.xyz:443",
-    "china-unicom.cname.cloudflare.468123.xyz:443",
+    "[2a06:98c1:3108:1:d0b:1f8b:50be:7815]:443",
+    "[2a06:98c1:3102:3a59:62:b7e4:2cc4:5646]:443",
+    "[2a06:98c1:3102:3a59:2f:e6c7:4a28:738c]:443",
+    "[2a06:98c1:310a:ea4b:761e:94a8:9ca8:6bb6]:443",
+    "[2a06:98c1:310b:cddd:9bbb:fab0:8926:a61a]:443",
+    "[2a06:98c1:310e:ef69:23dc:3bde:74c2:ccaf]:443",
+    "172.64.145.198:443",
+    "172.64.155.7:443",
 ]
 
 DATA_CENTER_ORG_KEYWORDS = [
@@ -79,6 +79,11 @@ DATA_CENTER_ORG_KEYWORDS = [
     "AKAMAI", "CLOUDFLARE", "FASTLY", "RACKSPACE", "EQUINIX", "LINODE", "VULTR",
     "HURRICANE", "TENCENT", "ALIBABA", "ALIYUN", "LEASEWEB",
 ]
+
+ACADEMIC_KEYWORDS = (
+    "UNIVERSITY", "ACADEMIC", "TSUKUBA", "COLLEGE", "RESEARCH",
+    "INSTITUTE OF", "POLYTECHNIC", "CAMPUS", "SINET", "SCHOOL",
+)
 
 RESIDENTIAL_ORG_KEYWORDS = [
     "NTT EAST", "NTT WEST", "NTT COMMUNICATIONS", "NTT BROADBAND", "KDDI", "DOCOMO",
@@ -187,24 +192,28 @@ def normalize_worker_base(raw: str) -> str:
     if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
         value = "https://" + value
     parts = urlsplit(value)
-    if not parts.netloc:
+    try:
+        _ = parts.port
+    except ValueError:
+        raise ConfigError(f"无法解析检测 Worker 地址：{value!r}") from None
+    if not parts.netloc or not parts.hostname or parts.path.startswith("//"):
         raise ConfigError(f"无法解析检测 Worker 地址：{value!r}")
 
     path = parts.path.rstrip("/")
     if not path.endswith("/check"):
         path = path + "/check"
 
-    query = parts.query
-    if "sstp=" not in query:
-        query = (query + "&" if query else "") + "sstp=vpn:vpn@"
-    else:
-        params = [item for item in query.split("&") if item]
-        for i, item in enumerate(params):
-            if item.startswith("sstp="):
-                target = item[len("sstp="):]
-                if "@" not in target:
-                    params[i] = "sstp=" + (target or "vpn:vpn") + "@"
-        query = "&".join(params)
+    params = [item for item in parts.query.split("&") if item]
+    sstp_param = "sstp=vpn:vpn@"
+    other_params: list[str] = []
+    for item in params:
+        if item.startswith("sstp="):
+            target = item[len("sstp="):]
+            sstp_param = item if "@" in target else f"sstp={target or 'vpn:vpn'}@"
+        else:
+            other_params.append(item)
+    other_params.append(sstp_param)
+    query = "&".join(other_params)
     return f"{parts.scheme}://{parts.netloc}{path}?{query}"
 
 
@@ -225,6 +234,10 @@ def normalize_endpoint(raw: str) -> str | None:
             return None
         host = match.group(1)
         port = match.group(2) or "443"
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
     else:
         colons = text.count(":")
         if colons == 0:
@@ -233,7 +246,13 @@ def normalize_endpoint(raw: str) -> str | None:
             host, port = text.rsplit(":", 1)
         else:  # 裸 IPv6
             host, port = text, "443"
-        if colons <= 1 and not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError:
+                return None
+        if colons <= 1 and (
+            ".." in host or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host)
+        ):
             return None
 
     try:
@@ -271,9 +290,19 @@ def derive_nodes_url() -> str:
     return "https://<owner>.github.io/<repo>/nodes.txt"
 
 
+def derive_prev_data_url(nodes_url: str) -> str:
+    """从 nodes_url 推导上一轮线上 data.json 地址；占位或非 HTTP 地址返回空串。"""
+    if "PREV_DATA_URL" in os.environ:
+        return os.environ["PREV_DATA_URL"].strip()
+    if nodes_url.startswith(("http://", "https://")) and "<" not in nodes_url and ">" not in nodes_url:
+        return nodes_url.rsplit("/", 1)[0] + "/data.json"
+    return ""
+
+
 @dataclass(frozen=True)
 class Config:
     vpngate_api: str
+    vpngate_web: str
     vpngate_mirror: str
     worker_base: str
     concurrency: int
@@ -286,17 +315,13 @@ class Config:
     edge_hosts: tuple[str, ...]
     optimal_api: str
     nodes_url: str
+    prev_data_url: str
     min_success_ratio: float
     max_residential_per_country: int
-    max_datacenter_per_country: int
 
     @classmethod
     def load(cls) -> "Config":
-        raw_worker = os.environ.get("CHECK_WORKER", "").strip()
-        if not raw_worker:
-            domain = os.environ.get("DOMAIN", "").strip()
-            if domain:
-                raw_worker = f"https://{domain}/check?sstp=vpn:vpn@"
+        raw_worker = os.environ.get("CHECK_WORKER", "").strip() or os.environ.get("DOMAIN", "").strip()
         worker_base = normalize_worker_base(raw_worker)
 
         static_raw = os.environ.get("HOSTS_ENTRY", "").strip()
@@ -306,9 +331,11 @@ class Config:
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
 
+        nodes_url = derive_nodes_url()
         return cls(
-            vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
-            vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
+            vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API).strip(),
+            vpngate_web=os.environ.get("VPNGATE_WEB", DEFAULT_VPNGATE_WEB).strip(),
+            vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR).strip(),
             worker_base=worker_base,
             concurrency=_env_int("CHECK_CONCURRENCY", 32, minimum=1),
             check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
@@ -319,10 +346,10 @@ class Config:
             template_html=os.path.join(REPO_DIR, "web", "index.html"),
             edge_hosts=tuple(edge_hosts),
             optimal_api=os.environ.get("OPTIMAL_API", DEFAULT_OPTIMAL_API),
-            nodes_url=derive_nodes_url(),
+            nodes_url=nodes_url,
+            prev_data_url=derive_prev_data_url(nodes_url),
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
-            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
-            max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
+            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 0),
         )
 
 
@@ -354,30 +381,200 @@ def make_session(pool_size: int = 32, retries: int = 2) -> requests.Session:
 # ---------------------------------------------------------------------------
 # 数据抓取与解析
 # ---------------------------------------------------------------------------
-def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str, Any]], str]:
-    try:
-        log("VPN GATE", f"获取官方 API: {cfg.vpngate_api}")
-        resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
-        resp.raise_for_status()
-        rows = parse_csv(resp.text)
-        if rows:
-            log("VPN GATE", f"主源(官方 API) 获取到 {len(rows)} 个原始节点")
-            return rows, "vpngate.net/api/iphone"
-        raise RuntimeError("官方 API 返回 0 行数据")
-    except Exception as exc:  # noqa: BLE001 - 需要降级到镜像
-        log("VPN GATE", f"官方 API 获取失败: {exc}")
+_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.S | re.I)
+_TD_RE = re.compile(r"<td\b[^>]*>(.*?)</td>", re.S | re.I)
+_TAG_RE = re.compile(r"<[^>]+>")
+_FLAG_RE = re.compile(r"flags/([A-Za-z]{2})\.png", re.I)
+_SSTP_HOST_RE = re.compile(
+    r"SSTP\s+Hostname\s*:\s*(?:<[^>]+>|\s)*([A-Za-z0-9.-]+)(?::(\d+))?",
+    re.I,
+)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_PING_RE = re.compile(r"Ping:\s*<b>\s*(\d+)\s*ms\s*</b>", re.I)
 
+
+def parse_web_html(text: str) -> list[Node]:
+    """从 VPN Gate 网页版 HTML 表格提取带 SSTP Hostname 的节点。"""
+    nodes: list[Node] = []
+    for tr_match in _TR_RE.finditer(text):
+        row_html = tr_match.group(1)
+        sstp_match = _SSTP_HOST_RE.search(row_html)
+        if not sstp_match:
+            continue
+        host = sstp_match.group(1).strip().lower()
+        if not host:
+            continue
+        if "." not in host:
+            host = f"{host}.opengw.net"
+        port = int(sstp_match.group(2)) if sstp_match.group(2) else 443
+        if not 1 <= port <= 65535:
+            continue
+
+        cells = _TD_RE.findall(row_html)
+        flag_match = _FLAG_RE.search(row_html)
+        country_code = flag_match.group(1).upper() if flag_match else ""
+        country = ""
+        if cells:
+            country = html.unescape(_TAG_RE.sub(" ", cells[0])).strip()
+
+        ip_target = cells[1] if len(cells) > 1 else row_html
+        ip_match = _IPV4_RE.search(ip_target)
+        ip = ip_match.group(0) if ip_match else ""
+
+        ping_match = _PING_RE.search(row_html)
+        ping = int(ping_match.group(1)) if ping_match else None
+
+        score: int | None = None
+        if cells:
+            raw_score = html.unescape(_TAG_RE.sub("", cells[-1])).replace(",", "").strip()
+            try:
+                score = int(raw_score)
+            except ValueError:
+                score = None
+
+        operator = ""
+        if len(cells) >= 9:
+            operator = html.unescape(_TAG_RE.sub(" ", cells[-2])).strip()
+
+        nodes.append(
+            Node(
+                host=host,
+                port=port,
+                ip=ip,
+                country=country,
+                country_code=country_code,
+                ping=ping,
+                score=score,
+                operator=operator,
+            )
+        )
+    return nodes
+
+
+def fetch_previous_residential(
+    cfg: Config, session: requests.Session
+) -> tuple[list[Node], dict[tuple[str, int], int]]:
+    """拉取上一轮已发布的 data.json 中存活的住宅节点及连续存活轮数，用于滚动扩容。"""
+    url = cfg.prev_data_url
+    if not url:
+        return [], {}
     try:
-        log("VPN GATE", f"回退镜像: {cfg.vpngate_mirror}")
-        resp = session.get(cfg.vpngate_mirror, timeout=cfg.http_timeout)
-        resp.raise_for_status()
-        rows = parse_mirror_json(resp.json())
-        if rows:
-            log("VPN GATE", f"回退源(镜像) 获取到 {len(rows)} 个原始节点")
-            return rows, "github-mirror"
-    except Exception as exc:  # noqa: BLE001
-        log("VPN GATE", f"回退镜像也失败: {exc}")
-    die("VPN GATE", "官方 API 与回退镜像均不可用，数据源完全失败")
+        resp = session.get(url, timeout=min(cfg.http_timeout, 15))
+        if resp.status_code != 200:
+            log("VPN GATE", f"跳过历史续期 ({url}): HTTP {resp.status_code}")
+            return [], {}
+        payload = resp.json()
+        countries = payload.get("countries") or {}
+        if not isinstance(countries, dict):
+            return [], {}
+        prev_nodes: list[Node] = []
+        streaks: dict[tuple[str, int], int] = {}
+        for group in countries.values():
+            if not isinstance(group, dict):
+                continue
+            for item in group.get("nodes") or []:
+                if not isinstance(item, dict) or item.get("residential") != "residential":
+                    continue
+                host = str(item.get("host") or "").strip().lower()
+                try:
+                    port = int(item.get("port") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not host or not 1 <= port <= 65535:
+                    continue
+                ping_val = item.get("ping")
+                score_val = item.get("score")
+                prev_streak = item.get("streak")
+                streak_val = prev_streak if isinstance(prev_streak, int) and prev_streak >= 1 else 1
+                key = (host, port)
+                streaks[key] = max(streaks.get(key, 0), streak_val)
+                prev_nodes.append(
+                    Node(
+                        host=host,
+                        port=port,
+                        ip=str(item.get("ip") or "").strip(),
+                        country=str(item.get("country") or group.get("name") or "").strip(),
+                        country_code=str(item.get("country_code") or group.get("code") or "").strip().upper(),
+                        ping=ping_val if isinstance(ping_val, int) else None,
+                        score=score_val if isinstance(score_val, int) else None,
+                    )
+                )
+        if prev_nodes:
+            log("VPN GATE", f"历史线上住宅节点 {len(prev_nodes)} 个将纳入本轮复测")
+        return prev_nodes, streaks
+    except Exception as exc:  # noqa: BLE001 - 历史文件缺失或格式不符不影响主流程
+        log("VPN GATE", f"跳过历史续期 ({url}): {exc}")
+        return [], {}
+
+
+def fetch_vpngate(
+    cfg: Config, session: requests.Session
+) -> tuple[list[Node], int, str, dict[tuple[str, int], int]]:
+    """合并抓取官方 API、官方网页与镜像源，并附带上一轮线上住宅节点做复测。"""
+    all_nodes: list[Node] = []
+    raw_count = 0
+    sources: list[str] = []
+
+    if cfg.vpngate_api:
+        try:
+            log("VPN GATE", f"获取官方 API: {cfg.vpngate_api}")
+            resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
+            resp.raise_for_status()
+            rows = parse_csv(resp.text)
+            if rows:
+                parsed = to_sstp_nodes(rows)
+                raw_count += len(rows)
+                all_nodes.extend(parsed)
+                sources.append("vpngate.net/api/iphone")
+                log("VPN GATE", f"官方 API 获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
+            else:
+                log("VPN GATE", "官方 API 返回 0 行数据")
+        except Exception as exc:  # noqa: BLE001 - 单源失败不影响其他源
+            log("VPN GATE", f"官方 API 获取失败: {exc}")
+
+    if cfg.vpngate_web:
+        try:
+            log("VPN GATE", f"获取官方网页: {cfg.vpngate_web}")
+            resp = session.get(cfg.vpngate_web, timeout=cfg.http_timeout)
+            resp.raise_for_status()
+            web_nodes = parse_web_html(resp.text)
+            if web_nodes:
+                raw_count += len(web_nodes)
+                all_nodes.extend(web_nodes)
+                sources.append("vpngate.net/en")
+                log("VPN GATE", f"官方网页提取 SSTP {len(web_nodes)} 个")
+            else:
+                log("VPN GATE", "官方网页未解析出 SSTP 节点")
+        except Exception as exc:  # noqa: BLE001
+            log("VPN GATE", f"官方网页获取失败: {exc}")
+
+    if cfg.vpngate_mirror:
+        try:
+            log("VPN GATE", f"获取镜像源: {cfg.vpngate_mirror}")
+            resp = session.get(cfg.vpngate_mirror, timeout=cfg.http_timeout)
+            resp.raise_for_status()
+            rows = parse_mirror_json(resp.json())
+            if rows:
+                parsed = to_sstp_nodes(rows)
+                raw_count += len(rows)
+                all_nodes.extend(parsed)
+                sources.append("github-mirror")
+                log("VPN GATE", f"镜像源获取原始 {len(rows)} 个，SSTP {len(parsed)} 个")
+            else:
+                log("VPN GATE", "镜像源返回 0 行数据")
+        except Exception as exc:  # noqa: BLE001
+            log("VPN GATE", f"镜像源获取失败: {exc}")
+
+    prev_nodes, prev_streaks = fetch_previous_residential(cfg, session)
+    if prev_nodes:
+        all_nodes.extend(prev_nodes)
+        sources.append("prev-residential")
+
+    if raw_count == 0 and not prev_nodes:
+        die("VPN GATE", "官方 API、网页与回退镜像均不可用，数据源完全失败")
+    if not all_nodes:
+        die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
+    return all_nodes, raw_count, " + ".join(sources), prev_streaks
 
 
 def parse_csv(text: str) -> list[dict[str, Any]]:
@@ -405,6 +602,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     idx_short = pick("countryshort", default=6)
     idx_ping = pick("ping")
     idx_score = pick("score")
+    idx_operator = pick("operator")
     idx_config = pick("openvpn_configdata_base64")
     if idx_config is None:
         idx_config = next(
@@ -435,7 +633,10 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
 
         def to_int(index: int | None) -> int | None:
             raw = cell(index)
-            return int(raw) if raw.isdigit() else None
+            try:
+                return int(raw)
+            except ValueError:
+                return None
 
         rows.append(
             {
@@ -446,6 +647,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
                 "config_b64": cell(idx_config),
                 "ping": to_int(idx_ping),
                 "score": to_int(idx_score),
+                "operator": cell(idx_operator),
             }
         )
     return rows
@@ -490,6 +692,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
                 ).strip(),
                 "ping": as_int("ping"),
                 "score": as_int("score"),
+                "operator": str(server.get("operator") or "").strip(),
             }
         )
     return rows
@@ -507,6 +710,7 @@ class Node:
     country_code: str
     ping: int | None = None
     score: int | None = None
+    operator: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -555,19 +759,25 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 country_code=(row.get("country_short") or "").strip().upper(),
                 ping=row.get("ping"),
                 score=row.get("score"),
+                operator=str(row.get("operator") or "").strip(),
             )
         )
     return nodes
 
 
 def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
-    seen: set[tuple[str, int]] = set()
+    by_key: dict[tuple[str, int], Node] = {}
     unique: list[Node] = []
     for node in nodes:
         key = (node.host, node.port)
-        if key in seen:
+        existing = by_key.get(key)
+        if existing is not None:
+            if not existing.operator and node.operator:
+                existing.operator = node.operator
+            if not existing.ip and node.ip:
+                existing.ip = node.ip
             continue
-        seen.add(key)
+        by_key[key] = node
         unique.append(node)
     return unique
 
@@ -581,18 +791,25 @@ def prioritize(nodes: list[Node]) -> list[Node]:
 
 
 # ---------------------------------------------------------------------------
-# 分类（以 Worker 的出口信息为准，缺失时才看 Operator 关键字）
+# 分类（排除学术/高校网，并以 Worker 的出口信息为准，缺失时看关键字）
 # ---------------------------------------------------------------------------
-def classify_network(org: str | None, is_datacenter: bool | None) -> str:
+def classify_network(
+    org: str | None,
+    is_datacenter: bool | None,
+    operator: str | None = None,
+) -> str:
+    upper_org = (org or "").upper()
+    upper_op = (operator or "").upper()
+    if any(kw in upper_org or kw in upper_op for kw in ACADEMIC_KEYWORDS):
+        return "datacenter"
     if is_datacenter is True:
         return "datacenter"
     if is_datacenter is False:
         return "residential"
-    upper = (org or "").upper()
-    if upper:
-        if any(keyword in upper for keyword in DATA_CENTER_ORG_KEYWORDS):
+    if upper_org:
+        if any(keyword in upper_org for keyword in DATA_CENTER_ORG_KEYWORDS):
             return "datacenter"
-        if any(keyword in upper for keyword in RESIDENTIAL_ORG_KEYWORDS):
+        if any(keyword in upper_org for keyword in RESIDENTIAL_ORG_KEYWORDS):
             return "residential"
     return "unknown"
 
@@ -600,12 +817,7 @@ def classify_network(org: str | None, is_datacenter: bool | None) -> str:
 # ---------------------------------------------------------------------------
 # 检测
 # ---------------------------------------------------------------------------
-def check_one(
-    node: Node,
-    session: requests.Session,
-    worker_base: str,
-    timeout: float,
-) -> dict[str, Any]:
+def _make_result_stub(node: Node, *, error: str | None = None) -> dict[str, Any]:
     result: dict[str, Any] = node.to_dict()
     result.update(
         {
@@ -617,11 +829,21 @@ def check_one(
             "exit": None,
             "latency_ms": None,
             "colo": None,
-            "error": None,
+            "error": error,
             "worker_error": False,
             "residential": "unknown",
         }
     )
+    return result
+
+
+def check_one(
+    node: Node,
+    session: requests.Session,
+    worker_base: str,
+    timeout: float,
+) -> dict[str, Any]:
+    result = _make_result_stub(node)
     url = worker_base + quote(f"{node.host}:{node.port}", safe="")
     try:
         response = session.get(url, timeout=timeout)
@@ -654,7 +876,9 @@ def check_one(
                 "org": org,
                 "is_datacenter": exit_info.get("is_datacenter"),
             }
-            result["residential"] = classify_network(org, exit_info.get("is_datacenter"))
+            result["residential"] = classify_network(
+                org, exit_info.get("is_datacenter"), node.operator
+            )
         elif success:
             result["residential"] = "unknown"
         return result
@@ -666,17 +890,28 @@ def check_one(
 
 def check_all(
     nodes: list[Node],
-    session: requests.Session,
+    session: requests.Session | None,
     cfg: Config,
 ) -> tuple[list[dict[str, Any]], int]:
     """并发检测；返回 (结果列表, 因整体超时未完成的数量)。"""
     results: list[dict[str, Any]] = []
     deadline = time.monotonic() + cfg.deadline_s
-    with ThreadPoolExecutor(max_workers=cfg.concurrency) as pool:
-        futures = {
-            pool.submit(check_one, node, session, cfg.worker_base, cfg.check_timeout): node
-            for node in nodes
-        }
+    thread_local = threading.local()
+
+    def run_node(target: Node) -> dict[str, Any]:
+        active = session
+        if active is None:
+            active = getattr(thread_local, "session", None)
+            if active is None:
+                active = make_session(pool_size=1, retries=0)
+                thread_local.session = active
+        return check_one(target, active, cfg.worker_base, cfg.check_timeout)
+
+    pool = ThreadPoolExecutor(max_workers=cfg.concurrency)
+    pending: set[Any] = set()
+    futures: dict[Any, Node] = {}
+    try:
+        futures = {pool.submit(run_node, node): node for node in nodes}
         pending = set(futures)
         try:
             for future in as_completed(pending, timeout=max(0.1, deadline - time.monotonic())):
@@ -684,6 +919,8 @@ def check_all(
                 results.append(future.result())
         except TimeoutError:
             log("CLOUDFLARE WORKER", f"整体检测超时（{cfg.deadline_s:.0f}s），未完成的节点按失败处理")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     timed_out = 0
     for future in pending:
@@ -696,23 +933,7 @@ def check_all(
             except Exception:  # noqa: BLE001
                 pass
         future.cancel()
-        stub = node.to_dict()
-        stub.update(
-            {
-                "protocol": "sstp",
-                "link": f"sstp://vpn:vpn@{node.host}:{node.port}",
-                "status": "failed",
-                "success": False,
-                "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                "exit": None,
-                "latency_ms": None,
-                "colo": None,
-                "error": "整体检测超时，未完成",
-                "worker_error": False,
-                "residential": "unknown",
-            }
-        )
-        results.append(stub)
+        results.append(_make_result_stub(node, error="整体检测超时，未完成"))
         timed_out += 1
     return results, timed_out
 
@@ -771,18 +992,40 @@ def sanitize_remark(text: str) -> str:
     return re.sub(r"[#$\r\n]", "", text).strip() or "节点"
 
 
+def _display_path(path: str) -> str:
+    try:
+        return os.path.relpath(path, REPO_DIR)
+    except ValueError:
+        return path
+
+
+def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
+    """排序权重：纯住宅优先，连胜稳节点（streak >= 2）置顶，延迟更低优先，连胜更长优先。"""
+    streak = int(node.get("streak") or 0)
+    return (
+        node.get("residential") != "residential",
+        streak < 2,
+        node.get("latency_ms") is None,
+        node.get("latency_ms") or 0,
+        -streak,
+    )
+
+
 def build_outputs(
     results: list[dict[str, Any]],
     raw_count: int,
     sstp_count: int,
     source: str,
-    worker_host: str,
     duration_s: float,
     timed_out: int,
+    prev_streaks: dict[tuple[str, int], int] | None = None,
 ) -> dict[str, Any]:
     available = [r for r in results if r.get("success")]
+    streaks = prev_streaks or {}
     countries: dict[str, dict[str, Any]] = {}
     for node in available:
+        key = (str(node.get("host") or ""), int(node.get("port") or 0))
+        node["streak"] = streaks.get(key, 0) + 1 if node.get("residential") == "residential" else 0
         code = (node.get("country_code") or "").upper() or "??"
         name = node.get("country") or COUNTRY_ZH.get(code) or code
         group = countries.setdefault(
@@ -797,9 +1040,7 @@ def build_outputs(
         group["residential"] = sum(1 for n in group["nodes"] if n.get("residential") == "residential")
         group["datacenter"] = sum(1 for n in group["nodes"] if n.get("residential") == "datacenter")
         group["unknown"] = group["count"] - group["residential"] - group["datacenter"]
-        group["nodes"].sort(
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0)
-        )
+        group["nodes"].sort(key=_node_sort_key)
 
     stats = {
         "raw_nodes": raw_count,
@@ -811,6 +1052,11 @@ def build_outputs(
         "timed_out": timed_out,
         "countries": len(countries),
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
+        "stable_residential": sum(
+            1
+            for n in available
+            if n.get("residential") == "residential" and int(n.get("streak") or 0) >= 2
+        ),
         "datacenter_est": sum(1 for n in available if n.get("residential") == "datacenter"),
         "unknown_est": sum(1 for n in available if n.get("residential") == "unknown"),
     }
@@ -818,7 +1064,6 @@ def build_outputs(
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "source": source,
-        "worker_host": worker_host,
         "duration_s": round(duration_s, 1),
         "stats": stats,
         "countries": countries,
@@ -833,29 +1078,30 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     index = 0
     ordered = sorted(
         data["countries"].items(),
-        key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
+        key=lambda kv: (-int(kv[1].get("residential") or 0), str(kv[1].get("code") or kv[0])),
     )
     for code, group in ordered:
         name = COUNTRY_ZH.get(code) or group.get("name") or code
-        nodes = sorted(
-            group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
+        residential = sorted(
+            (n for n in group["nodes"] if n.get("residential") == "residential"),
+            key=_node_sort_key,
         )
-        residential = [n for n in nodes if n.get("residential") == "residential"]
-        others = [n for n in nodes if n.get("residential") != "residential"]
-        chosen = residential[: cfg.max_residential_per_country] + others[: cfg.max_datacenter_per_country]
-        counters = {"residential": 0, "datacenter": 0, "unknown": 0}
+        chosen = (
+            residential[: cfg.max_residential_per_country]
+            if cfg.max_residential_per_country > 0
+            else residential
+        )
+        counter = 0
         for node in chosen:
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
             seen_links.add(link)
-            kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
-            counters[kind_key] += 1
-            kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
+            counter += 1
             entry = edge_hosts[index % len(edge_hosts)]
             index += 1
-            lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[kind_key]:02d}')}${link}")
+            tag = "住宅-稳" if int(node.get("streak") or 0) >= 2 else "住宅"
+            lines.append(f"{entry}#{sanitize_remark(f'{name}-{tag}-{counter:02d}')}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -869,28 +1115,31 @@ def atomic_write_text(path: str, text: str) -> None:
 
 
 def write_outputs(
-    data: dict[str, Any], cfg: Config, edge_hosts: list[str]
+    data: dict[str, Any],
+    cfg: Config,
+    edge_hosts: list[str],
+    nodes_text: str | None = None,
 ) -> tuple[str, str, str, str]:
+    if nodes_text is None:
+        nodes_text = build_nodes_text(data, edge_hosts, cfg)
     os.makedirs(cfg.public_dir, exist_ok=True)
     data_path = os.path.join(cfg.public_dir, "data.json")
     html_path = os.path.join(cfg.public_dir, "index.html")
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
 
-    atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-
     if os.path.exists(cfg.template_html):
         with open(cfg.template_html, "r", encoding="utf-8") as handle:
-            html = handle.read()
+            page_html = handle.read()
     else:
-        html = (
+        page_html = (
             "<!doctype html><html><head><meta charset='utf-8'><title>VPN Gate SSTP</title></head>"
             "<body><h1>VPN Gate SSTP 节点</h1><pre id='out'>加载中…</pre></body>"
             "<script>fetch('data.json').then(r=>r.json())"
-            ".then(d=>out.textContent=JSON.stringify(d.stats,null,2))"
-            ".catch(e=>out.textContent='加载失败: '+e)</script></html>"
+            ".then(d=>document.getElementById('out').textContent=JSON.stringify(d.stats,null,2))"
+            ".catch(e=>document.getElementById('out').textContent='加载失败: '+e)</script></html>"
         )
-    atomic_write_text(html_path, html)
-    nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    atomic_write_text(html_path, page_html)
     atomic_write_text(nodes_path, nodes_text)
     return data_path, html_path, nodes_path, nodes_text
 
@@ -908,16 +1157,16 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| 可用 | {stats['success']} |\n",
         f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
         f"| 国家/地区 | {stats['countries']} |\n",
-        f"| 住宅 / 机房 / 未知 | {stats['residential_est']} / {stats['datacenter_est']} / {stats['unknown_est']} |\n",
-        f"| 发布节点行数 | {nodes_count} |\n",
+        f"| 住宅 / 机房 / 未知 | {stats['residential_est']}（稳定 {stats.get('stable_residential', 0)}）/ {stats['datacenter_est']} / {stats['unknown_est']} |\n",
+        f"| 发布节点行数（纯住宅） | {nodes_count} |\n",
         f"| 用时 | {data['duration_s']}s |\n",
         f"| 数据源 | {data['source']} |\n",
     ]
-    top = sorted(data["countries"].values(), key=lambda g: -g["count"])[:5]
+    top = sorted(data["countries"].values(), key=lambda g: -g["residential"])[:5]
     if top:
-        rows.append("\n**节点最多的 5 个国家/地区**\n\n| 国家/地区 | 数量 | 住宅 |\n| :--- | ---: | ---: |\n")
+        rows.append("\n**住宅节点最多的 5 个国家/地区**\n\n| 国家/地区 | 住宅 | 全部可用 |\n| :--- | ---: | ---: |\n")
         for group in top:
-            rows.append(f"| {group['name']}（{group['code']}）| {group['count']} | {group['residential']} |\n")
+            rows.append(f"| {group['name']}（{group['code']}）| {group['residential']} | {group['count']} |\n")
     rows.append(f"\n订阅地址：`{cfg.nodes_url}`\n")
     with open(summary_path, "a", encoding="utf-8") as handle:
         handle.write("".join(rows))
@@ -937,16 +1186,8 @@ def main() -> None:
     log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
     log("CONFIG", f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s")
 
-    rows, source = fetch_vpngate(cfg, session)
-    raw_count = len(rows)
-    if raw_count == 0:
-        die("VPN GATE", "VPN Gate 返回 0 个原始节点，拒绝生成空结果")
-
-    sstp_nodes = to_sstp_nodes(rows)
+    sstp_nodes, raw_count, source, prev_streaks = fetch_vpngate(cfg, session)
     sstp_count = len(sstp_nodes)
-    if sstp_count == 0:
-        die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
-
     unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
     if cfg.max_check_nodes > 0:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
@@ -955,7 +1196,7 @@ def main() -> None:
     log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
 
     check_started = time.time()
-    results, timed_out = check_all(unique_nodes, session, cfg)
+    results, timed_out = check_all(unique_nodes, None, cfg)
     elapsed = time.time() - check_started
 
     success = [r for r in results if r.get("success")]
@@ -978,24 +1219,27 @@ def main() -> None:
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
 
-    worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(
         results=results,
         raw_count=raw_count,
         sstp_count=sstp_count,
         source=source,
-        worker_host=worker_host,
         duration_s=time.time() - started,
         timed_out=timed_out,
+        prev_streaks=prev_streaks,
     )
 
     edge_hosts = get_combined_edge_hosts(cfg, session)
-    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
+    nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    if not nodes_text.strip():
+        die("RESULT", "没有可用的住宅节点，本次不发布（保留上一次产物）")
+
+    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts, nodes_text)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
-    log("RESULT", f"可用节点 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
-    log("WEBSITE", f"生成 {os.path.relpath(data_path, REPO_DIR)}")
-    log("WEBSITE", f"生成 {os.path.relpath(html_path, REPO_DIR)}")
-    log("WEBSITE", f"生成 {os.path.relpath(nodes_path, REPO_DIR)}")
+    log("RESULT", f"可用节点 {data['stats']['success']}（住宅 {data['stats']['residential_est']}）, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
+    log("WEBSITE", f"生成 {_display_path(data_path)}")
+    log("WEBSITE", f"生成 {_display_path(html_path)}")
+    log("WEBSITE", f"生成 {_display_path(nodes_path)}")
     log("USAGE", f"把 {cfg.nodes_url} 填入 edgetunnel 后台「自定义优选 IP」")
     write_step_summary(data, nodes_count, cfg)
     log("WEBSITE", "完成（GitHub Pages 部署由 workflow 执行）")

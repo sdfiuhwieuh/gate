@@ -66,7 +66,7 @@ jobs:
 
       - name: Run pipeline
         env:
-          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
+          DOMAIN: ${{ secrets.DOMAIN }}
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
@@ -85,7 +85,14 @@ jobs:
           echo "GET ${api} -> ${status}"
 
           if [ "${status}" = "200" ]; then
-            echo "GitHub Pages 已启用"
+            if grep -q '"build_type"[[:space:]]*:[[:space:]]*"legacy"' /tmp/pages.json 2>/dev/null; then
+              put=$(curl -sS -o /tmp/pages-put.json -w '%{http_code}' -X PUT \
+                "${auth[@]}" -H "Content-Type: application/json" \
+                -d '{"build_type":"workflow"}' "${api}")
+              echo "PUT ${api} (switch legacy -> workflow) -> ${put}"
+            else
+              echo "GitHub Pages 已启用"
+            fi
             exit 0
           fi
 
@@ -127,5 +134,6 @@ jobs:
 
       - name: Show site URL
         run: |
-          echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
-          echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+          repo_name="${GITHUB_REPOSITORY#*/}"
+          echo "订阅地址：https://${{ github.repository_owner }}.github.io/${repo_name}/nodes.txt"
+          echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${repo_name}/"

@@ -211,6 +211,7 @@
           ['可用节点', s.success != null ? s.success : 0],
           ['国家/地区', s.countries != null ? s.countries : 0],
           ['住宅出口', s.residential_est != null ? s.residential_est : 0],
+          ['稳定住宅', s.stable_residential != null ? s.stable_residential : 0],
           ['机房出口', s.datacenter_est != null ? s.datacenter_est : 0],
           ['已检测', s.checked != null ? s.checked : 0],
           ['失败', s.failed != null ? s.failed : 0],
@@ -221,8 +222,7 @@
         }).join('');
         document.getElementById('meta').textContent =
           '最后更新：' + (d.generated_at || '未知') +
-          '｜数据源：' + (d.source || '未知') +
-          '｜Worker：' + (d.worker_host || '未知');
+          '｜数据源：' + (d.source || '未知');
         document.getElementById('sub-url').textContent =
           location.origin + location.pathname.replace(/[^/]*$/, '') + 'nodes.txt';
       }
@@ -247,32 +247,42 @@
         }).sort(function (a, b) { return (b.count || 0) - (a.count || 0); });
 
         var html = '';
-        var total = 0;
+        var visibleLinks = [];
+        var allCount = 0;
         groups.forEach(function (g) {
-          var nodes = (g.nodes || []).filter(function (n) { return nodeMatches(n, g); });
+          var rawNodes = g.nodes || [];
+          allCount += rawNodes.length;
+          var nodes = rawNodes.filter(function (n) { return nodeMatches(n, g); });
           if (!nodes.length) return;
-          total += nodes.length;
+          var resCount = nodes.filter(function (n) { return n.residential === 'residential'; }).length;
+          var dcCount = nodes.filter(function (n) { return n.residential === 'datacenter'; }).length;
           var name = g.name || g.code || '未知';
           html += '<section class="country"><div class="country-head">' +
             '<strong>' + esc(name) + '</strong>' +
             '<span class="pill">' + esc(g.code || '??') + '</span>' +
             '<span class="pill">共 ' + esc(nodes.length) + ' 个</span>' +
-            '<span class="pill res">住宅 ' + esc(g.residential || 0) + '</span>' +
-            '<span class="pill dc">机房 ' + esc(g.datacenter || 0) + '</span>' +
+            '<span class="pill res">住宅 ' + esc(resCount) + '</span>' +
+            '<span class="pill dc">机房 ' + esc(dcCount) + '</span>' +
             '</div>';
           nodes.forEach(function (n) {
+            var link = 'sstp://vpn:vpn@' + n.host + ':' + n.port;
+            visibleLinks.push(link);
             var kind = n.residential === 'residential' ? '住宅'
               : (n.residential === 'datacenter' ? '机房' : '未知');
             var latency = n.latency_ms != null ? esc(n.latency_ms) + ' ms' : '—';
             var org = n.exit && n.exit.org ? esc(n.exit.org) : '';
             var exitCountry = n.exit && n.exit.country ? esc(n.exit.country) : '';
+            var streakBadge = (n.residential === 'residential' && (n.streak || 0) >= 2)
+              ? '<span class="pill res">稳×' + esc(n.streak) + '</span>'
+              : '';
             html += '<div class="node">' +
               '<span class="host">' + esc(n.host) + ':' + esc(n.port) + '</span>' +
               '<span class="pill ' + (n.residential === 'residential' ? 'res' : (n.residential === 'datacenter' ? 'dc' : '')) + '">' + kind + '</span>' +
+              streakBadge +
               '<span class="muted">' + latency + '</span>' +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +
               (org ? '<span class="muted grow">' + org + '</span>' : '<span class="grow"></span>') +
-              '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>' +
+              '<button class="copy" data-link="' + esc(link) + '">复制</button>' +
               '</div>';
           });
           html += '</section>';
@@ -289,18 +299,18 @@
           });
         });
 
-        var allLinks = [];
-        groups.forEach(function (g) {
-          (g.nodes || []).forEach(function (n) {
-            allLinks.push('sstp://vpn:vpn@' + n.host + ':' + n.port);
-          });
-        });
-        document.getElementById('copy-all').onclick = function () { copyText(allLinks.join('\n')); };
+        document.getElementById('copy-all').onclick = function () {
+          if (!visibleLinks.length) {
+            toast('当前没有可复制的节点');
+            return;
+          }
+          copyText(visibleLinks.join('\n'));
+        };
         document.getElementById('foot').textContent =
-          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个可用节点，每 5 分钟自动刷新。';
+          '当前显示 ' + visibleLinks.length + ' 个节点；共 ' + allCount + ' 个可用节点，每 5 分钟自动刷新。';
       }
 
-      function load() {
+      function load(manual) {
         var url = 'data.json?ts=' + Date.now();
         fetch(url, { cache: 'no-store' })
           .then(function (res) {
@@ -314,8 +324,13 @@
               renderStats();
               render();
             }
+            if (manual) toast('已刷新');
           })
           .catch(function (err) {
+            if (state.data) {
+              toast('刷新失败：' + err.message);
+              return;
+            }
             document.getElementById('list').innerHTML =
               '<div class="empty">数据加载失败：' + esc(err.message) +
               '<br /><br />若刚部署完成，请等待 1–2 分钟后刷新。</div>';
@@ -339,11 +354,10 @@
       });
 
       document.getElementById('refresh').addEventListener('click', function () {
-        load();
-        toast('已刷新');
+        load(true);
       });
 
-      load();
+      load(false);
       state.timer = setInterval(load, 5 * 60 * 1000);
     })();
   </script>
