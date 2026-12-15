@@ -310,15 +310,17 @@ def test_main_excludes_academic_operator_from_nodes_txt(server, monkeypatch, tmp
     assert data["stats"]["checked"] == 1
 
 
-def test_main_dedupes_same_exit_ip_in_nodes_txt(server, monkeypatch, tmp_path):
+def test_main_dedupes_same_ip_port_and_labels_extra_line_in_nodes_txt(server, monkeypatch, tmp_path):
     tcp_a = b64("proto tcp\nremote 203.0.113.30 995\n")
     tcp_b = b64("proto tcp\nremote 203.0.113.31 443\n")
+    tcp_c = b64("proto tcp\nremote 203.0.113.32 443\n")
     csv_body = "\n".join(
         [
             "*",
             HEADER,
             f"public-a,203.0.113.30,1000,10,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_a}",
             f"public-b,203.0.113.31,900,20,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_b}",
+            f"public-c,203.0.113.32,800,30,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_c}",
             "*",
         ]
     )
@@ -328,7 +330,10 @@ def test_main_dedupes_same_exit_ip_in_nodes_txt(server, monkeypatch, tmp_path):
     vpngate.main()
 
     lines = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8").strip().splitlines()
-    assert lines == ["edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-b.opengw.net:443"]
+    assert lines == [
+        "edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-b.opengw.net:443",
+        "edge.example.com:443#日本-住宅-02-线路2$sstp://vpn:vpn@public-a.opengw.net:995",
+    ]
 
 
 def test_main_refuses_to_publish_when_zero_residential(server, monkeypatch, tmp_path):
@@ -442,8 +447,7 @@ def test_main_default_min_clean_score_filters_proxy_public_vpn_and_hosting(serve
         ]
 
     base = server(csv_body, payload_for, ipa_handler=ipa_handler)
-    prepare_env(monkeypatch, base, tmp_path / "public", IP_API_URL=f"{base}/ip-api")
-    monkeypatch.delenv("MIN_CLEAN_SCORE", raising=False)
+    prepare_env(monkeypatch, base, tmp_path / "public", IP_API_URL=f"{base}/ip-api", MIN_CLEAN_SCORE="80")
 
     vpngate.main()
 
@@ -560,8 +564,7 @@ def test_main_max_latency_ms_drops_slow_nodes_from_nodes_txt(server, monkeypatch
         return {**CHECK_OK, "responseTime": 5900, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.71"}}
 
     base = server(csv_body, payload_for)
-    prepare_env(monkeypatch, base, tmp_path / "public")
-    monkeypatch.delenv("MAX_LATENCY_MS", raising=False)
+    prepare_env(monkeypatch, base, tmp_path / "public", MAX_LATENCY_MS="4200")
 
     vpngate.main()
 

@@ -67,12 +67,12 @@ GitHub Actions (手动或 cron)
 | `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按历史稳节点与 Ping 优先排列 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MIN_PREV_KEEP_RATIO` | `0.25` | 上轮历史住宅 ≥ 20 个时要求至少保留的比例，防止 Runner/检测端异常覆盖线上订阅；`0` 关闭 |
-| `MIN_CLEAN_SCORE` | `80` | 写入 `nodes.txt` 的最低纯净分（0–100，默认 `80` 自动剔除 `ip-api` 标 `proxy:true` 脏代理与 `public-vpn` 降权节点）；`0` 不拦截 |
-| `MAX_LATENCY_MS` | `4200` | 建链测活延迟上限（毫秒），超限慢节点不入 `nodes.txt`；`0` 不限制 |
+| `MIN_CLEAN_SCORE` | `0` | 写入 `nodes.txt` 的最低纯净分（0–100，默认 `0` 不拦截；设为 `80` 可剔除 `ip-api` 标 `proxy:true` 代理与 `public-vpn` 降权节点）|
+| `MAX_LATENCY_MS` | `0` | 建链测活延迟上限（毫秒），`0` 表示不限制 |
 | `RETRY_443` | `1` | 对失败的历史住宅/低 Ping 非 443 节点补测 `:443`（最多 40 个），设为 `0` 关闭 |
 | `IP_API_URL` | `ip-api.com/batch` | 出口风险批量查验地址（每批 100 IP，异常自动降级跳过）；设空可关闭 |
-| `MAX_RESIDENTIAL_PER_COUNTRY` | `0`（工作流 `12`） | 每个国家/地区写入 `nodes.txt` 的住宅节点上限，`0` 表示不限制 |
-| `INCLUDE_COUNTRIES` | 空（工作流 `JP,KR,HK,SG,TW`） | 逗号分隔国家代码白名单，仅过滤写入 `nodes.txt` 的地区 |
+| `MAX_RESIDENTIAL_PER_COUNTRY` | `0` | 每个国家/地区写入 `nodes.txt` 的住宅节点上限，`0` 表示不限制 |
+| `INCLUDE_COUNTRIES` | 空 | 逗号分隔国家代码白名单（如 `JP,KR,HK,SG,TW`，留空或 `ALL` 表示不限地区）|
 | `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置双栈优选池 | 自定义优选入口池（7 个实测 SIN 双栈），逗号分隔，可带端口，如 `a.com:443,[2a06:...]:443` |
 | `OPTIMAL_API` | 空 | 可选外部优选 API（默认关闭，仅用静态实测池；配置后最多补充前 4 个非重复端点） |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
@@ -92,7 +92,7 @@ GitHub Actions (手动或 cron)
 
 - 仅写入判定为住宅（`residential`）的可用节点，机房与未识别节点不入订阅
 - 备注中的 `#`、`$` 会被剔除，避免破坏行格式
-- 同一链接不会重复出现
+- 同 IP 且同端口自动去重；同 IP 不同端口会保留，并在备注末尾附加 `-线路2`、`-线路3` 等标识
 
 ### `data.json`（schema_version = 1）
 
@@ -176,7 +176,7 @@ A：主要依据 Worker 返回的出口 ASN 与 `is_datacenter` 标记（来自�
 
 **Q：为什么客户端测速延迟常见 1,000–3,000ms+**
 A：`edgetunnel` 的 `$sstp://` 属于无状态冷建链，客户端每次测速/新建连接都要让 Worker 重跑一遍完整的 `TLS → SSTP → PPP(LCP/Auth/IPCP) → 内层 TCP/HTTPS`（约 8–12 个 RTT）。可通过以下方式明显降低延迟与波动：
-- 工作流默认开启 `MAX_LATENCY_MS=4200`、`INCLUDE_COUNTRIES='JP,KR,HK,SG,TW'`、`MAX_RESIDENTIAL_PER_COUNTRY=12`，剔除慢速与跨洲节点；
+- 可在环境变量或仓库 Variables 中设置 `MAX_LATENCY_MS=4200`、`INCLUDE_COUNTRIES=JP,KR,HK,SG,TW`、`MAX_RESIDENTIAL_PER_COUNTRY=12`，剔除慢速与跨洲节点；
 - 在 `edgetunnel` 路径开启 `?ed=2560`（WebSocket 0-RTT），并定期无代理运行本地 `cfst` 更新优选入口；
 - 如需降到 `150–300ms` 级别且不再触发每次冷握手，可在轻量 VPS / 软路由上常驻运行 OpenVPN/SSTP 客户端暴露固定 `socks5://` 给 `edgetunnel` 落地。
 

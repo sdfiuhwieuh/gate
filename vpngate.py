@@ -348,7 +348,7 @@ class Config:
     include_countries: tuple[str, ...] = ()
     check_mode: str = "worker"
     ip_api_url: str = ""
-    min_clean_score: int = 80
+    min_clean_score: int = 0
     retry_443: bool = True
     min_prev_keep_ratio: float = 0.25
     local_check_script: str = DEFAULT_LOCAL_CHECK_SCRIPT
@@ -374,6 +374,8 @@ class Config:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
 
         raw_countries = os.environ.get("INCLUDE_COUNTRIES", "").strip()
+        if raw_countries.upper() in ("ALL", "*"):
+            raw_countries = ""
         include_countries = tuple(
             dict.fromkeys(c.strip().upper() for c in raw_countries.split(",") if c.strip())
         )
@@ -400,12 +402,12 @@ class Config:
             include_countries=include_countries,
             check_mode=check_mode,
             ip_api_url=os.environ.get("IP_API_URL", DEFAULT_IP_API_URL).strip(),
-            min_clean_score=_env_int("MIN_CLEAN_SCORE", 80),
+            min_clean_score=_env_int("MIN_CLEAN_SCORE", 0),
             retry_443=_env_bool("RETRY_443", True),
             min_prev_keep_ratio=_env_float("MIN_PREV_KEEP_RATIO", 0.25, minimum=0.0),
             local_check_script=os.environ.get("LOCAL_CHECK_SCRIPT", DEFAULT_LOCAL_CHECK_SCRIPT).strip()
             or DEFAULT_LOCAL_CHECK_SCRIPT,
-            max_latency_ms=_env_int("MAX_LATENCY_MS", 4200),
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 0),
         )
 
 
@@ -1429,7 +1431,8 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
     lines: list[str] = []
     seen_links: set[str] = set()
-    seen_exit_ips: set[str] = set()
+    seen_ip_ports: set[tuple[str, int]] = set()
+    ip_line_counts: dict[str, int] = {}
     index = 0
     ordered = sorted(
         data["countries"].items(),
@@ -1453,20 +1456,26 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             latency_ms = node.get("latency_ms")
             if cfg.max_latency_ms > 0 and latency_ms is not None and int(latency_ms) > cfg.max_latency_ms:
                 continue
-            link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+            port = int(node["port"])
+            link = f"sstp://vpn:vpn@{node['host']}:{port}"
             if link in seen_links:
                 continue
             exit_ip = str((node.get("exit") or {}).get("ip") or "").strip()
-            if exit_ip and exit_ip in seen_exit_ips:
+            node_ip = exit_ip or str(node.get("ip") or "").strip()
+            if node_ip and (node_ip, port) in seen_ip_ports:
                 continue
             seen_links.add(link)
-            if exit_ip:
-                seen_exit_ips.add(exit_ip)
+            line_num = 1
+            if node_ip:
+                seen_ip_ports.add((node_ip, port))
+                line_num = ip_line_counts.get(node_ip, 0) + 1
+                ip_line_counts[node_ip] = line_num
             counter += 1
             entry = edge_hosts[index % len(edge_hosts)]
             index += 1
             tag = "住宅-稳" if int(node.get("streak") or 0) >= 2 else "住宅"
-            lines.append(f"{entry}#{sanitize_remark(f'{name}-{tag}-{counter:02d}')}${link}")
+            line_suffix = f"-线路{line_num}" if line_num >= 2 else ""
+            lines.append(f"{entry}#{sanitize_remark(f'{name}-{tag}-{counter:02d}{line_suffix}')}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 

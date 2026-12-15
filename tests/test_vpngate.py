@@ -453,13 +453,13 @@ def test_prioritize_puts_steady_and_prev_residential_first():
     ]
 
 
-def test_build_nodes_text_dedupes_same_exit_ip_and_prefers_443():
+def test_build_nodes_text_dedupes_same_ip_port_and_labels_extra_lines():
     data = {
         "countries": {
             "JP": {
                 "code": "JP",
                 "name": "日本",
-                "residential": 3,
+                "residential": 4,
                 "nodes": [
                     {
                         "host": "dup-highport.opengw.net", "port": 995,
@@ -472,6 +472,11 @@ def test_build_nodes_text_dedupes_same_exit_ip_and_prefers_443():
                         "exit": {"ip": "198.51.100.7"},
                     },
                     {
+                        "host": "dup-same-port.opengw.net", "port": 443,
+                        "residential": "residential", "latency_ms": 50, "streak": 2,
+                        "exit": {"ip": "198.51.100.7"},
+                    },
+                    {
                         "host": "distinct.opengw.net", "port": 443,
                         "residential": "residential", "latency_ms": 80, "streak": 1,
                         "exit": {"ip": "198.51.100.8"},
@@ -480,12 +485,38 @@ def test_build_nodes_text_dedupes_same_exit_ip_and_prefers_443():
             }
         }
     }
-    cfg = make_config(max_residential_per_country=2)
+    cfg = make_config(max_residential_per_country=0)
     text = vpngate.build_nodes_text(data, ["e.example.com:443"], cfg)
     lines = text.strip().splitlines()
     assert lines == [
         "e.example.com:443#日本-住宅-稳-01$sstp://vpn:vpn@dup-443.opengw.net:443",
-        "e.example.com:443#日本-住宅-02$sstp://vpn:vpn@distinct.opengw.net:443",
+        "e.example.com:443#日本-住宅-稳-02-线路2$sstp://vpn:vpn@dup-highport.opengw.net:995",
+        "e.example.com:443#日本-住宅-03$sstp://vpn:vpn@distinct.opengw.net:443",
+    ]
+
+
+def test_build_nodes_text_uses_entry_ip_fallback_and_numbers_multiple_ports():
+    data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "日本",
+                "residential": 4,
+                "nodes": [
+                    {"host": "a.opengw.net", "port": 443, "ip": "203.0.113.10", "residential": "residential", "latency_ms": 20},
+                    {"host": "b.opengw.net", "port": 443, "ip": "203.0.113.10", "residential": "residential", "latency_ms": 30},
+                    {"host": "c.opengw.net", "port": 995, "ip": "203.0.113.10", "residential": "residential", "latency_ms": 40},
+                    {"host": "d.opengw.net", "port": 1697, "ip": "203.0.113.10", "residential": "residential", "latency_ms": 50},
+                ],
+            }
+        }
+    }
+    text = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config())
+    lines = text.strip().splitlines()
+    assert lines == [
+        "e.example.com:443#日本-住宅-01$sstp://vpn:vpn@a.opengw.net:443",
+        "e.example.com:443#日本-住宅-02-线路2$sstp://vpn:vpn@c.opengw.net:995",
+        "e.example.com:443#日本-住宅-03-线路3$sstp://vpn:vpn@d.opengw.net:1697",
     ]
 
 
@@ -557,6 +588,9 @@ def test_config_load_parses_include_countries(monkeypatch):
     monkeypatch.delenv("HOSTS_ENTRY", raising=False)
     cfg = vpngate.Config.load()
     assert cfg.include_countries == ("JP", "KR")
+
+    monkeypatch.setenv("INCLUDE_COUNTRIES", "ALL")
+    assert vpngate.Config.load().include_countries == ()
 
 
 def test_classify_rejects_hosting_org_keywords():
@@ -669,7 +703,7 @@ def test_check_via_local_parses_node_output(tmp_path):
     assert results[0]["latency_ms"] == 88
 
 
-def test_config_load_defaults_min_clean_score_80_and_local_mode(monkeypatch):
+def test_config_load_defaults_unrestricted_and_local_mode(monkeypatch):
     monkeypatch.delenv("CHECK_WORKER", raising=False)
     monkeypatch.delenv("DOMAIN", raising=False)
     monkeypatch.delenv("MIN_CLEAN_SCORE", raising=False)
@@ -679,8 +713,10 @@ def test_config_load_defaults_min_clean_score_80_and_local_mode(monkeypatch):
     cfg = vpngate.Config.load()
     assert cfg.check_mode == "local"
     assert cfg.worker_base == ""
-    assert cfg.min_clean_score == 80
-    assert cfg.max_latency_ms == 4200
+    assert cfg.min_clean_score == 0
+    assert cfg.max_latency_ms == 0
+    assert cfg.max_residential_per_country == 0
+    assert cfg.include_countries == ()
     assert cfg.optimal_api == ""
     assert cfg.retry_443 is True
 
