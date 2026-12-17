@@ -73,7 +73,9 @@ GitHub Actions (手动或 cron)
 | `IP_API_URL` | `ip-api.com/batch` | 出口风险批量查验地址（每批 100 IP，异常自动降级跳过）；设空可关闭 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `0` | 每个国家/地区写入 `nodes.txt` 的住宅节点上限，`0` 表示不限制 |
 | `INCLUDE_COUNTRIES` | 空 | 逗号分隔国家代码白名单（如 `JP,KR,HK,SG,TW`，留空或 `ALL` 表示不限地区）|
-| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置双栈优选池 | 自定义优选入口池（7 个实测 SIN 双栈），逗号分隔，可带端口，如 `a.com:443,[2a06:...]:443` |
+| `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置 CF 域名池 | 自定义优选入口池（443 + 8443 Cloudflare/SaaS 域名为主，附 IPv4 兜底），逗号分隔，可带端口 |
+| `PROBE_EDGES` | `1` | 导出前对入口池执行 `/cdn-cgi/trace` 真 Cloudflare 探活与测速排序（设 `0` 关闭）|
+| `EDGE_PROBE_TIMEOUT` | `3.5` | 单个入口探活超时（秒）|
 | `OPTIMAL_API` | 空 | 可选外部优选 API（默认关闭，仅用静态实测池；配置后最多补充前 4 个非重复端点） |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
 | `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 双镜像 | 节点数据源（`VPNGATE_MIRROR` 支持逗号分隔 JSON/CSV），设空可禁用 |

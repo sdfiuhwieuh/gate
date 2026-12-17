@@ -31,6 +31,7 @@ def make_config(**overrides):
         prev_data_url="",
         min_success_ratio=0.0,
         max_residential_per_country=0,
+        probe_edges=False,
     )
     values.update(overrides)
     return vpngate.Config(**values)
@@ -520,11 +521,43 @@ def test_build_nodes_text_uses_entry_ip_fallback_and_numbers_multiple_ports():
     ]
 
 
-def test_default_edge_hosts_alternates_ipv4_and_ipv6():
-    assert not vpngate.DEFAULT_EDGE_HOSTS[0].startswith("[")
-    assert vpngate.DEFAULT_EDGE_HOSTS[1].startswith("[")
-    assert not vpngate.DEFAULT_EDGE_HOSTS[2].startswith("[")
-    assert vpngate.DEFAULT_EDGE_HOSTS[3].startswith("[")
+def test_default_edge_hosts_uses_domains_and_alternates_ports():
+    assert all(not h.startswith("[") for h in vpngate.DEFAULT_EDGE_HOSTS)
+    assert any(h.endswith(":443") for h in vpngate.DEFAULT_EDGE_HOSTS)
+    assert any(h.endswith(":8443") for h in vpngate.DEFAULT_EDGE_HOSTS)
+
+
+def test_probe_edge_hosts_filters_dead_and_interleaves_ports(monkeypatch):
+    def fake_probe(ep, timeout, check_host=""):
+        mapping = {
+            "slow443.example.com:443": ("slow443.example.com:443", 443, True, 120),
+            "fast443.example.com:443": ("fast443.example.com:443", 443, True, 30),
+            "fast8443.example.com:8443": ("fast8443.example.com:8443", 8443, True, 45),
+            "dead.example.com:443": ("dead.example.com:443", 443, False, None),
+        }
+        return mapping[ep]
+
+    monkeypatch.setattr(vpngate, "probe_one_edge", fake_probe)
+    result = vpngate.probe_edge_hosts(
+        [
+            "slow443.example.com:443",
+            "fast443.example.com:443",
+            "fast8443.example.com:8443",
+            "dead.example.com:443",
+        ],
+        timeout=2.0,
+    )
+    assert result == [
+        "fast443.example.com:443",
+        "fast8443.example.com:8443",
+        "slow443.example.com:443",
+    ]
+
+
+def test_get_combined_edge_hosts_falls_back_when_all_probes_fail(monkeypatch):
+    monkeypatch.setattr(vpngate, "probe_edge_hosts", lambda *args, **kwargs: [])
+    cfg = make_config(probe_edges=True)
+    assert vpngate.get_combined_edge_hosts(cfg, object()) == ["a.example.com:443", "b.example.com:443"]
 
 
 def test_get_combined_edge_hosts_caps_optimal_api_and_keeps_static_first():

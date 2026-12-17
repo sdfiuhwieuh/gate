@@ -24,6 +24,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -72,16 +74,39 @@ DEFAULT_LOCAL_CHECK_SCRIPT = os.path.join(REPO_DIR, "sstp_check.mjs")
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
-# 静态优选入口池（可用 EDGE_HOSTS 整体覆盖；IPv4/IPv6 交替兜底实测 54–56ms 新加坡节点）
+# 静态优选入口池（443 + 8443 Cloudflare/SaaS 域名为主，附 IPv4 兜底；运行前自动探活排序）
 DEFAULT_EDGE_HOSTS = [
+    "saas.sin.fan:443",
+    "saas.sin.fan:8443",
+    "www.shopify.com:443",
+    "www.wto.org:8443",
+    "www.wto.org:443",
+    "www.dbs.com.sg:8443",
+    "www.visa.com.sg:443",
+    "openai.com:8443",
+    "cf.vvhan.com:443",
+    "cf.vvhan.com:8443",
+    "cdn.7zz.cn:443",
+    "cdn.7zz.cn:8443",
+    "p.etime.vip:443",
+    "cf.468123.xyz:8443",
+    "cdn.204910.best:443",
+    "cf2.996616.xyz:8443",
+    "cf.nyanya.moe:443",
+    "auto.dolby.dpdns.org:8443",
+    "cf.877774.xyz:443",
+    "bbs.alipansou.com:8443",
+    "cdn.ctn32.us.kg:443",
+    "img.856518.xyz:8443",
+    "icook.hk:443",
+    "ahrefs.com:8443",
+    "time.is:443",
+    "cmcc.vvvv.ee:443",
     "172.64.145.198:443",
-    "[2a06:98c1:3108:1:d0b:1f8b:50be:7815]:443",
     "172.64.155.7:443",
-    "[2a06:98c1:3102:3a59:62:b7e4:2cc4:5646]:443",
-    "[2a06:98c1:3102:3a59:2f:e6c7:4a28:738c]:443",
-    "[2a06:98c1:310a:ea4b:761e:94a8:9ca8:6bb6]:443",
-    "[2a06:98c1:310e:ef69:23dc:3bde:74c2:ccaf]:443",
 ]
+
+NON_TLS_PORTS = {80, 8080, 8880, 2052, 2082, 2086, 2095}
 
 DATA_CENTER_ORG_KEYWORDS = [
     "GOOGLE", "AMAZON", "AWS", "MICROSOFT", "OVH", "HETZNER", "DIGITALOCEAN",
@@ -293,6 +318,32 @@ def normalize_endpoint(raw: str) -> str | None:
     return f"{host}:{port_number}"
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def split_host_port(endpoint: str, default_port: int = 443) -> tuple[str, int]:
+    text = endpoint.strip()
+    if text.startswith("["):
+        match = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", text)
+        if match:
+            return match.group(1), int(match.group(2) or default_port)
+    if text.count(":") == 1:
+        host, raw_port = text.rsplit(":", 1)
+        if raw_port.isdigit():
+            return host, int(raw_port)
+    return text, default_port
+
+
 def parse_edge_hosts(raw: str) -> list[str]:
     endpoints: list[str] = []
     seen: set[str] = set()
@@ -353,6 +404,8 @@ class Config:
     min_prev_keep_ratio: float = 0.25
     local_check_script: str = DEFAULT_LOCAL_CHECK_SCRIPT
     max_latency_ms: int = 0
+    probe_edges: bool = True
+    edge_probe_timeout: float = 3.5
 
     @classmethod
     def load(cls) -> "Config":
@@ -408,6 +461,8 @@ class Config:
             local_check_script=os.environ.get("LOCAL_CHECK_SCRIPT", DEFAULT_LOCAL_CHECK_SCRIPT).strip()
             or DEFAULT_LOCAL_CHECK_SCRIPT,
             max_latency_ms=_env_int("MAX_LATENCY_MS", 0),
+            probe_edges=_env_bool("PROBE_EDGES", True),
+            edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
         )
 
 
@@ -1286,6 +1341,83 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     return endpoints
 
 
+def probe_one_edge(
+    endpoint: str, timeout: float, check_host: str = ""
+) -> tuple[str, int, bool, int | None]:
+    """执行 TCP/TLS + /cdn-cgi/trace 校验，剔除失效或非 Cloudflare 优选入口。"""
+    host, port = split_host_port(endpoint, 443)
+    if _is_ip_literal(host):
+        sni = check_host if (check_host and not _is_ip_literal(check_host)) else ""
+    else:
+        sni = host
+    req_host = sni or host
+    req = (
+        f"GET /cdn-cgi/trace HTTP/1.1\r\n"
+        f"Host: {req_host}\r\n"
+        f"User-Agent: Mozilla/5.0\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii", errors="ignore")
+
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            if port not in NON_TLS_PORTS:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                with ctx.wrap_socket(sock, server_hostname=sni or None) as tls_sock:
+                    tls_sock.sendall(req)
+                    raw = tls_sock.recv(2048).decode("utf-8", errors="ignore")
+            else:
+                sock.sendall(req)
+                raw = sock.recv(2048).decode("utf-8", errors="ignore")
+
+        lower = raw.lower()
+        is_cf = ("colo=" in lower) or ("cf-ray:" in lower) or ("server: cloudflare" in lower)
+        if not is_cf:
+            return endpoint, port, False, None
+        return endpoint, port, True, int((time.monotonic() - t0) * 1000)
+    except Exception:  # noqa: BLE001
+        return endpoint, port, False, None
+
+
+def probe_edge_hosts(endpoints: list[str], timeout: float, check_host: str = "") -> list[str]:
+    """并发探活优选入口，按延迟排序并交替排列 443 与非 443 端口。"""
+    if not endpoints:
+        return []
+    alive_443: list[tuple[int, str]] = []
+    alive_other: list[tuple[int, str]] = []
+    failed: list[str] = []
+    workers = min(16, max(1, len(endpoints)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(probe_one_edge, ep, timeout, check_host) for ep in endpoints]
+        for fut in as_completed(futures):
+            ep, port, ok, ms = fut.result()
+            if ok and ms is not None:
+                (alive_443 if port == 443 else alive_other).append((ms, ep))
+            else:
+                failed.append(ep)
+
+    alive_443.sort(key=lambda x: x[0])
+    alive_other.sort(key=lambda x: x[0])
+    interleaved: list[str] = []
+    for i in range(max(len(alive_443), len(alive_other))):
+        if i < len(alive_443):
+            interleaved.append(alive_443[i][1])
+        if i < len(alive_other):
+            interleaved.append(alive_other[i][1])
+
+    log(
+        "EDGE POOL",
+        f"真 CF 优选探活: 候选 {len(endpoints)} -> 可用 {len(interleaved)} "
+        f"(443端口 {len(alive_443)} / 其他端口 {len(alive_other)})",
+    )
+    if failed:
+        log("EDGE POOL", f"失效/非CF优选入口 ({len(failed)}): {', '.join(sorted(failed))}")
+    return interleaved
+
+
 def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]:
     api_endpoints = fetch_optimal_endpoints(cfg, session)
     combined: list[str] = []
@@ -1308,6 +1440,12 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
         "EDGE POOL",
         f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API 采纳 {added_api}/{len(api_endpoints)} 个, 合并 {len(combined)} 个",
     )
+    if cfg.probe_edges and not _is_loopback_url(cfg.worker_base):
+        worker_host = urlsplit(cfg.worker_base).hostname or ""
+        probed = probe_edge_hosts(combined, cfg.edge_probe_timeout, check_host=worker_host)
+        if probed:
+            return probed
+        log("EDGE POOL", "探活全部失败，回退使用原始合并列表")
     return combined
 
 
