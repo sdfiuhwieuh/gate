@@ -218,6 +218,7 @@
           ['机房出口', s.datacenter_est != null ? s.datacenter_est : 0],
           ['已检测', s.checked != null ? s.checked : 0],
           ['失败', s.failed != null ? s.failed : 0],
+          ['活跃入口', s.edge_total != null ? (s.edge_alive != null ? s.edge_alive : 0) + '/' + s.edge_total : '—'],
           ['耗时', (d.duration_s != null ? d.duration_s : '?') + 's']
         ];
         document.getElementById('stats').innerHTML = items.map(function (it) {

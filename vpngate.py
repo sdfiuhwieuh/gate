@@ -406,6 +406,8 @@ class Config:
     max_latency_ms: int = 0
     probe_edges: bool = True
     edge_probe_timeout: float = 3.5
+    check_retries: int = 1
+    edge_per_node: int = 2
 
     @classmethod
     def load(cls) -> "Config":
@@ -463,6 +465,8 @@ class Config:
             max_latency_ms=_env_int("MAX_LATENCY_MS", 0),
             probe_edges=_env_bool("PROBE_EDGES", True),
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
+            check_retries=_env_int("CHECK_RETRIES", 1),
+            edge_per_node=_env_int("EDGE_PER_NODE", 2, minimum=1),
         )
 
 
@@ -1057,7 +1061,7 @@ def _build_result_from_payload(node: Node, payload: dict[str, Any]) -> dict[str,
     return result
 
 
-def check_one(
+def _check_once(
     node: Node,
     session: requests.Session,
     worker_base: str,
@@ -1078,6 +1082,25 @@ def check_one(
         return result
 
 
+def check_one(
+    node: Node,
+    session: requests.Session,
+    worker_base: str,
+    timeout: float,
+    retries: int = 0,
+) -> dict[str, Any]:
+    result = _check_once(node, session, worker_base, timeout)
+    for _ in range(max(0, retries)):
+        if result.get("success"):
+            break
+        err = str(result.get("error") or "")
+        if result.get("worker_error") and err.startswith("HTTP 4") and err != "HTTP 429":
+            break
+        time.sleep(1.5)
+        result = _check_once(node, session, worker_base, timeout)
+    return result
+
+
 def check_all(
     nodes: list[Node],
     session: requests.Session | None,
@@ -1095,6 +1118,8 @@ def check_all(
             if active is None:
                 active = make_session(pool_size=1, retries=0)
                 thread_local.session = active
+        if cfg.check_retries > 0:
+            return check_one(target, active, cfg.worker_base, cfg.check_timeout, retries=cfg.check_retries)
         return check_one(target, active, cfg.worker_base, cfg.check_timeout)
 
     pool = ThreadPoolExecutor(max_workers=cfg.concurrency)
@@ -1418,7 +1443,11 @@ def probe_edge_hosts(endpoints: list[str], timeout: float, check_host: str = "")
     return interleaved
 
 
-def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]:
+def get_combined_edge_hosts(
+    cfg: Config,
+    session: requests.Session,
+    edge_stats: dict[str, int] | None = None,
+) -> list[str]:
     api_endpoints = fetch_optimal_endpoints(cfg, session)
     combined: list[str] = []
     seen: set[str] = set()
@@ -1440,13 +1469,21 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
         "EDGE POOL",
         f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API 采纳 {added_api}/{len(api_endpoints)} 个, 合并 {len(combined)} 个",
     )
+    edge_total = len(combined)
+    edge_alive = edge_total
+    result = combined
     if cfg.probe_edges and not _is_loopback_url(cfg.worker_base):
         worker_host = urlsplit(cfg.worker_base).hostname or ""
         probed = probe_edge_hosts(combined, cfg.edge_probe_timeout, check_host=worker_host)
+        edge_alive = len(probed)
         if probed:
-            return probed
-        log("EDGE POOL", "探活全部失败，回退使用原始合并列表")
-    return combined
+            result = probed
+        else:
+            log("EDGE POOL", "探活全部失败，回退使用原始合并列表")
+    if edge_stats is not None:
+        edge_stats["edge_total"] = edge_total
+        edge_stats["edge_alive"] = edge_alive
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1609,11 +1646,16 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
                 line_num = ip_line_counts.get(node_ip, 0) + 1
                 ip_line_counts[node_ip] = line_num
             counter += 1
-            entry = edge_hosts[index % len(edge_hosts)]
-            index += 1
-            tag = "住宅-稳" if int(node.get("streak") or 0) >= 2 else "住宅"
+            copies = max(1, min(cfg.edge_per_node, len(edge_hosts)))
+            streak = int(node.get("streak") or 0)
+            tag = f"住宅-稳×{streak}" if streak >= 2 else "住宅"
             line_suffix = f"-线路{line_num}" if line_num >= 2 else ""
-            lines.append(f"{entry}#{sanitize_remark(f'{name}-{tag}-{counter:02d}{line_suffix}')}${link}")
+            for k in range(1, copies + 1):
+                entry = edge_hosts[index % len(edge_hosts)]
+                index += 1
+                edge_suffix = f"-线{k}" if copies > 1 else ""
+                remark = f"{name}-{tag}-{counter:02d}{line_suffix}{edge_suffix}"
+                lines.append(f"{entry}#{sanitize_remark(remark)}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -1670,6 +1712,7 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
         f"| 国家/地区 | {stats['countries']} |\n",
         f"| 住宅 / 机房 / 未知 | {stats['residential_est']}（稳定 {stats.get('stable_residential', 0)} · 极净 {stats.get('clean_residential', 0)}）/ {stats['datacenter_est']} / {stats['unknown_est']} |\n",
+        f"| 活跃优选入口 | {stats.get('edge_alive', 0)} / {stats.get('edge_total', 0)} |\n",
         f"| 发布节点行数（纯住宅） | {nodes_count} |\n",
         f"| 用时 | {data['duration_s']}s |\n",
         f"| 数据源 | {data['source']} |\n",
@@ -1802,13 +1845,18 @@ def main() -> None:
         cfg=cfg,
     )
 
-    edge_hosts = get_combined_edge_hosts(cfg, session)
+    edge_stats: dict[str, int] = {}
+    edge_hosts = get_combined_edge_hosts(cfg, session, edge_stats=edge_stats)
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
     if not nodes_text.strip():
         die("RESULT", "没有可用的住宅节点，本次不发布（保留上一次产物）")
 
-    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts, nodes_text)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
+    data["stats"]["edge_total"] = edge_stats.get("edge_total", len(edge_hosts))
+    data["stats"]["edge_alive"] = edge_stats.get("edge_alive", len(edge_hosts))
+    data["stats"]["exported_nodes"] = nodes_count
+
+    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts, nodes_text)
     log(
         "RESULT",
         f"可用节点 {data['stats']['success']}（住宅 {data['stats']['residential_est']}，极净 {data['stats']['clean_residential']}）, "

@@ -90,6 +90,8 @@ jobs:
           MAX_RESIDENTIAL_PER_COUNTRY: ${{ vars.MAX_RESIDENTIAL_PER_COUNTRY || '0' }}
           MAX_LATENCY_MS: ${{ vars.MAX_LATENCY_MS || '0' }}
           MIN_CLEAN_SCORE: ${{ vars.MIN_CLEAN_SCORE || '0' }}
+          CHECK_RETRIES: ${{ vars.CHECK_RETRIES || '1' }}
+          EDGE_PER_NODE: ${{ vars.EDGE_PER_NODE || '2' }}
           OPTIMAL_API: ${{ vars.OPTIMAL_API || '' }}
         run: python vpngate.py
 
@@ -147,6 +149,9 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: public
+
+      - name: Wait for artifact indexing
+        run: sleep 15
 
       - name: Deploy to GitHub Pages
         id: deployment

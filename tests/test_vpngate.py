@@ -32,6 +32,8 @@ def make_config(**overrides):
         min_success_ratio=0.0,
         max_residential_per_country=0,
         probe_edges=False,
+        check_retries=0,
+        edge_per_node=1,
     )
     values.update(overrides)
     return vpngate.Config(**values)
@@ -402,7 +404,7 @@ def test_build_outputs_and_nodes_text_prioritize_stable_streak_nodes():
     text = vpngate.build_nodes_text(data, ["edge.example.com:443"], make_config())
     lines = text.strip().splitlines()
     assert lines == [
-        "edge.example.com:443#日本-住宅-稳-01$sstp://vpn:vpn@steady.opengw.net:995",
+        "edge.example.com:443#日本-住宅-稳×3-01$sstp://vpn:vpn@steady.opengw.net:995",
         "edge.example.com:443#日本-住宅-02$sstp://vpn:vpn@fresh.opengw.net:443",
     ]
 
@@ -490,8 +492,8 @@ def test_build_nodes_text_dedupes_same_ip_port_and_labels_extra_lines():
     text = vpngate.build_nodes_text(data, ["e.example.com:443"], cfg)
     lines = text.strip().splitlines()
     assert lines == [
-        "e.example.com:443#日本-住宅-稳-01$sstp://vpn:vpn@dup-443.opengw.net:443",
-        "e.example.com:443#日本-住宅-稳-02-线路2$sstp://vpn:vpn@dup-highport.opengw.net:995",
+        "e.example.com:443#日本-住宅-稳×2-01$sstp://vpn:vpn@dup-443.opengw.net:443",
+        "e.example.com:443#日本-住宅-稳×2-02-线路2$sstp://vpn:vpn@dup-highport.opengw.net:995",
         "e.example.com:443#日本-住宅-03$sstp://vpn:vpn@distinct.opengw.net:443",
     ]
 
@@ -557,7 +559,82 @@ def test_probe_edge_hosts_filters_dead_and_interleaves_ports(monkeypatch):
 def test_get_combined_edge_hosts_falls_back_when_all_probes_fail(monkeypatch):
     monkeypatch.setattr(vpngate, "probe_edge_hosts", lambda *args, **kwargs: [])
     cfg = make_config(probe_edges=True)
-    assert vpngate.get_combined_edge_hosts(cfg, object()) == ["a.example.com:443", "b.example.com:443"]
+    stats = {}
+    assert vpngate.get_combined_edge_hosts(cfg, object(), edge_stats=stats) == [
+        "a.example.com:443",
+        "b.example.com:443",
+    ]
+    assert stats == {"edge_total": 2, "edge_alive": 0}
+
+
+def test_build_nodes_text_multi_edge_per_node_with_multi_port_suffix():
+    data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "日本",
+                "residential": 2,
+                "nodes": [
+                    {"host": "a.opengw.net", "port": 443, "ip": "203.0.113.10", "residential": "residential", "latency_ms": 20},
+                    {"host": "b.opengw.net", "port": 995, "ip": "203.0.113.10", "residential": "residential", "latency_ms": 40},
+                ],
+            }
+        }
+    }
+    cfg = make_config(edge_per_node=2)
+    text = vpngate.build_nodes_text(data, ["e1.example.com:443", "e2.example.com:8443"], cfg)
+    assert text.strip().splitlines() == [
+        "e1.example.com:443#日本-住宅-01-线1$sstp://vpn:vpn@a.opengw.net:443",
+        "e2.example.com:8443#日本-住宅-01-线2$sstp://vpn:vpn@a.opengw.net:443",
+        "e1.example.com:443#日本-住宅-02-线路2-线1$sstp://vpn:vpn@b.opengw.net:995",
+        "e2.example.com:8443#日本-住宅-02-线路2-线2$sstp://vpn:vpn@b.opengw.net:995",
+    ]
+
+
+def test_check_one_retries_soft_failure_and_skips_4xx_worker_error(monkeypatch):
+    monkeypatch.setattr(vpngate.time, "sleep", lambda _: None)
+    calls = []
+
+    class Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def __init__(self, sequence):
+            self._seq = list(sequence)
+
+        def get(self, url, timeout):
+            calls.append(url)
+            return self._seq.pop(0)
+
+    node = Node("vpn1.opengw.net", 443, "1.1.1.1", "Japan", "JP")
+    ok_res = vpngate.check_one(
+        node,
+        FakeSession([
+            Resp(200, {"success": False, "error": "timeout"}),
+            Resp(200, {"success": True, "responseTime": 99, "exit": {"ip": "1.1.1.2", "is_datacenter": False, "asn": {"org": "KDDI"}}}),
+        ]),
+        "https://worker.example.com/check?sstp=vpn:vpn@",
+        5.0,
+        retries=1,
+    )
+    assert ok_res["success"] is True
+    assert len(calls) == 2
+
+    calls.clear()
+    err_res = vpngate.check_one(
+        node,
+        FakeSession([Resp(404, {})]),
+        "https://worker.example.com/check?sstp=vpn:vpn@",
+        5.0,
+        retries=1,
+    )
+    assert err_res["worker_error"] is True
+    assert len(calls) == 1
 
 
 def test_get_combined_edge_hosts_caps_optimal_api_and_keeps_static_first():
@@ -752,6 +829,9 @@ def test_config_load_defaults_unrestricted_and_local_mode(monkeypatch):
     assert cfg.include_countries == ()
     assert cfg.optimal_api == ""
     assert cfg.retry_443 is True
+    assert cfg.check_retries == 1
+    assert cfg.edge_per_node == 2
+    assert cfg.probe_edges is True
 
 
 def test_build_nodes_text_filters_max_latency_ms():

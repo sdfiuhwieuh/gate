@@ -62,6 +62,7 @@ GitHub Actions (手动或 cron)
 | `CHECK_WORKER` | `worker` 模式必需 | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流可由 Secret `DOMAIN` 自动补全 |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host（`auto`/`local` 模式下可留空）|
 | `CHECK_CONCURRENCY` | `32` | 并发检测数，建议 16–32 |
+| `CHECK_RETRIES` | `1` | Worker 单节点软失败重试次数，设为 `0` 关闭 |
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时立即停止排队任务并按失败处理 |
 | `MAX_CHECK_NODES` | `0` | 最多检测多少个节点，`0` 表示全部；按历史稳节点与 Ping 优先排列 |
@@ -76,6 +77,7 @@ GitHub Actions (手动或 cron)
 | `EDGE_HOSTS` / `HOSTS_ENTRY` | 内置 CF 域名池 | 自定义优选入口池（443 + 8443 Cloudflare/SaaS 域名为主，附 IPv4 兜底），逗号分隔，可带端口 |
 | `PROBE_EDGES` | `1` | 导出前对入口池执行 `/cdn-cgi/trace` 真 Cloudflare 探活与测速排序（设 `0` 关闭）|
 | `EDGE_PROBE_TIMEOUT` | `3.5` | 单个入口探活超时（秒）|
+| `EDGE_PER_NODE` | `2` | 每个住宅节点轮换分配的优选入口数（如 `2` 会输出 `-线1`、`-线2` 互为备份）|
 | `OPTIMAL_API` | 空 | 可选外部优选 API（默认关闭，仅用静态实测池；配置后最多补充前 4 个非重复端点） |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
 | `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 双镜像 | 节点数据源（`VPNGATE_MIRROR` 支持逗号分隔 JSON/CSV），设空可禁用 |
@@ -95,6 +97,7 @@ GitHub Actions (手动或 cron)
 - 仅写入判定为住宅（`residential`）的可用节点，机房与未识别节点不入订阅
 - 备注中的 `#`、`$` 会被剔除，避免破坏行格式
 - 同 IP 且同端口自动去重；同 IP 不同端口会保留，并在备注末尾附加 `-线路2`、`-线路3` 等标识
+- 默认每个节点按 `EDGE_PER_NODE=2` 分配两条不同入口（`-线1`、`-线2` 交替 443/8443 互为备份）
 
 ### `data.json`（schema_version = 1）
 

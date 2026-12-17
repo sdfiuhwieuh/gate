@@ -162,6 +162,8 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("MIN_CLEAN_SCORE", "0")
     monkeypatch.setenv("MAX_LATENCY_MS", "0")
     monkeypatch.setenv("RETRY_443", "0")
+    monkeypatch.setenv("CHECK_RETRIES", "0")
+    monkeypatch.setenv("EDGE_PER_NODE", "1")
     monkeypatch.setenv("MIN_PREV_KEEP_RATIO", "0")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
     monkeypatch.setenv("CHECK_TIMEOUT", "5")
@@ -186,6 +188,9 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
     assert data["stats"]["raw_nodes"] == 2
     assert data["stats"]["sstp_nodes"] == 1
     assert data["stats"]["success"] == 1
+    assert data["stats"]["edge_total"] == 1
+    assert data["stats"]["edge_alive"] == 1
+    assert data["stats"]["exported_nodes"] == 1
     assert data["countries"]["JP"]["count"] == 1
     assert data["countries"]["JP"]["nodes"][0]["residential"] == "residential"
     assert "worker_host" not in data
@@ -278,7 +283,7 @@ def test_main_merges_api_web_mirror_and_prev_residential(server, monkeypatch, tm
     assert "vpn-web.opengw.net:995" in nodes_text
     assert "vpn-mirror.opengw.net:443" in nodes_text
     assert "public-csvm.opengw.net:443" in nodes_text
-    assert "美国-住宅-稳-01$sstp://vpn:vpn@vpn-prev.opengw.net:1443" in nodes_text
+    assert "美国-住宅-稳×2-01$sstp://vpn:vpn@vpn-prev.opengw.net:1443" in nodes_text
     assert "vpn-prev-dc.opengw.net" not in nodes_text
 
     data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
