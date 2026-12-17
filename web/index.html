@@ -299,12 +299,14 @@
             var streakBadge = (n.residential === 'residential' && (n.streak || 0) >= 2)
               ? '<span class="pill res">稳×' + esc(n.streak) + '</span>'
               : '';
+            var sessText = n.sessions != null ? '<span class="muted">在线 ' + esc(n.sessions) + '</span>' : '';
             html += '<div class="node">' +
               '<span class="host">' + esc(n.host) + ':' + esc(n.port) + '</span>' +
               '<span class="pill ' + (n.residential === 'residential' ? 'res' : (n.residential === 'datacenter' ? 'dc' : '')) + '">' + kind + '</span>' +
               cleanBadge +
               streakBadge +
               '<span class="muted">' + latency + '</span>' +
+              sessText +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +
               (org ? '<span class="muted grow">' + org + '</span>' : '<span class="grow"></span>') +
               '<button class="copy" data-link="' + esc(link) + '">复制</button>' +

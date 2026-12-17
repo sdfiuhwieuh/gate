@@ -35,7 +35,8 @@ on:
           - local
 
 permissions:
-  contents: read
+  contents: write
+  actions: write
   pages: write
   id-token: write
 
@@ -52,10 +53,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
@@ -92,7 +93,7 @@ jobs:
           MIN_CLEAN_SCORE: ${{ vars.MIN_CLEAN_SCORE || '0' }}
           CHECK_RETRIES: ${{ vars.CHECK_RETRIES || '1' }}
           EDGE_PER_NODE: ${{ vars.EDGE_PER_NODE || '2' }}
-          OPTIMAL_API: ${{ vars.OPTIMAL_API || '' }}
+          OPTIMAL_API: ${{ vars.OPTIMAL_API || 'https://cf.090227.xyz/cmcc?ips=2&port=443,https://cf.090227.xyz/ct?ips=1&port=443,https://cf.090227.xyz/cu?ips=1&port=443' }}
         run: python vpngate.py
 
       - name: Ensure GitHub Pages is enabled
@@ -143,10 +144,10 @@ jobs:
           exit 1
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: public
 
@@ -155,10 +156,42 @@ jobs:
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
       - name: Show site URL
         run: |
           repo_name="${GITHUB_REPOSITORY#*/}"
           echo "订阅地址：https://${{ github.repository_owner }}.github.io/${repo_name}/nodes.txt"
           echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${repo_name}/"
+
+      - name: Keepalive repository (every 14+ days)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          now=$(date +%s)
+          last_file=".github/keepalive/last_run.txt"
+          last_ts=0
+          if [ -f "${last_file}" ]; then
+            last_str=$(cat "${last_file}" 2>/dev/null || true)
+            last_ts=$(date -d "${last_str}" +%s 2>/dev/null || echo 0)
+          fi
+          if [ $((now - last_ts)) -ge 1209600 ]; then
+            mkdir -p .github/keepalive
+            date -u +"%Y-%m-%d %H:%M:%S UTC" > "${last_file}"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add "${last_file}"
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: keepalive $(date -u +%Y-%m-%d)"
+              git pull --rebase origin main || true
+              git push origin HEAD:main || true
+            fi
+          fi
+
+      - name: Prune old workflow runs
+        if: github.event_name == 'schedule'
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 7
+          keep_minimum_runs: 20

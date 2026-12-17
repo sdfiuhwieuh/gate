@@ -53,6 +53,9 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SCHEMA_VERSION = 1
 
+# Cloudflare Workers 免费版每日请求额度（仅用于日志占比提示）
+CF_FREE_DAILY_REQUESTS = 100_000
+
 # VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
 DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
 DEFAULT_VPNGATE_WEB = "https://www.vpngate.net/en/"
@@ -60,6 +63,7 @@ DEFAULT_VPNGATE_MIRROR = ",".join(
     (
         "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
         "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+        "https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html",
     )
 )
 # 默认仅使用本地实测的静态双栈入口池；需要外接第三方 API 时通过 OPTIMAL_API 传入
@@ -76,30 +80,38 @@ PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
 # 静态优选入口池（443 + 8443 Cloudflare/SaaS 域名为主，附 IPv4 兜底；运行前自动探活排序）
 DEFAULT_EDGE_HOSTS = [
-    "saas.sin.fan:443",
+    "www.cloudflare-cn.com:443",
     "saas.sin.fan:8443",
-    "www.shopify.com:443",
+    "store.ubi.com:443",
     "www.wto.org:8443",
-    "www.wto.org:443",
+    "mfa.gov.ua:443",
     "www.dbs.com.sg:8443",
-    "www.visa.com.sg:443",
+    "saas.sin.fan:443",
     "openai.com:8443",
-    "cf.vvhan.com:443",
+    "www.shopify.com:443",
     "cf.vvhan.com:8443",
-    "cdn.7zz.cn:443",
+    "www.wto.org:443",
     "cdn.7zz.cn:8443",
-    "p.etime.vip:443",
+    "www.visa.com.sg:443",
     "cf.468123.xyz:8443",
-    "cdn.204910.best:443",
+    "cf.0sm.com:443",
     "cf2.996616.xyz:8443",
-    "cf.nyanya.moe:443",
+    "cf.vvhan.com:443",
     "auto.dolby.dpdns.org:8443",
-    "cf.877774.xyz:443",
+    "cdn.7zz.cn:443",
     "bbs.alipansou.com:8443",
-    "cdn.ctn32.us.kg:443",
+    "p.etime.vip:443",
     "img.856518.xyz:8443",
-    "icook.hk:443",
+    "cdn.204910.best:443",
     "ahrefs.com:8443",
+    "cf.nyanya.moe:443",
+    "cf.877774.xyz:443",
+    "cdn.ctn32.us.kg:443",
+    "icook.hk:443",
+    "icook.tw:443",
+    "ip.sb:443",
+    "cf.090227.xyz:443",
+    "cdns.doon.eu.org:443",
     "time.is:443",
     "cmcc.vvvv.ee:443",
     "172.64.145.198:443",
@@ -107,6 +119,31 @@ DEFAULT_EDGE_HOSTS = [
 ]
 
 NON_TLS_PORTS = {80, 8080, 8880, 2052, 2082, 2086, 2095}
+
+# 明确属于永久性失败或限流的特征：命中则不再重试，避免白耗 Worker 额度
+NON_RETRYABLE_ERROR_MARKERS = (
+    "http 400",
+    "http 401",
+    "http 403",
+    "http 404",
+    "http 429",
+    "too many requests",
+    "quota",
+    "refused",
+    "econnrefused",
+    "nxdomain",
+    "enotfound",
+    "no such host",
+    "invalid",
+    "unauthorized",
+    "auth failed",
+)
+
+_FORBIDDEN_PUBLIC_PATTERNS = (
+    re.compile(r"vless://", re.I),
+    re.compile(r"\b(?:ADMIN|KEY|TOKEN|UUID)\s*[:=]", re.I),
+    re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.I),
+)
 
 DATA_CENTER_ORG_KEYWORDS = [
     "GOOGLE", "AMAZON", "AWS", "MICROSOFT", "OVH", "HETZNER", "DIGITALOCEAN",
@@ -508,6 +545,7 @@ _SSTP_HOST_RE = re.compile(
 )
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _PING_RE = re.compile(r"Ping:\s*<b>\s*(\d+)\s*ms\s*</b>", re.I)
+_SESSIONS_RE = re.compile(r"([\d,]+)\s+sessions", re.I)
 
 
 def parse_web_html(text: str) -> list[Node]:
@@ -541,6 +579,9 @@ def parse_web_html(text: str) -> list[Node]:
         ping_match = _PING_RE.search(row_html)
         ping = int(ping_match.group(1)) if ping_match else None
 
+        sess_match = _SESSIONS_RE.search(row_html)
+        sessions = int(sess_match.group(1).replace(",", "")) if sess_match else None
+
         score: int | None = None
         if cells:
             raw_score = html.unescape(_TAG_RE.sub("", cells[-1])).replace(",", "").strip()
@@ -563,6 +604,7 @@ def parse_web_html(text: str) -> list[Node]:
                 ping=ping,
                 score=score,
                 operator=operator,
+                sessions=sessions,
             )
         )
     return nodes
@@ -768,6 +810,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     idx_short = pick("countryshort", default=6)
     idx_ping = pick("ping")
     idx_score = pick("score")
+    idx_sessions = pick("numvpnsessions", "sessions")
     idx_operator = pick("operator")
     idx_config = pick("openvpn_configdata_base64")
     if idx_config is None:
@@ -813,6 +856,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
                 "config_b64": cell(idx_config),
                 "ping": to_int(idx_ping),
                 "score": to_int(idx_score),
+                "sessions": to_int(idx_sessions),
                 "operator": cell(idx_operator),
             }
         )
@@ -858,6 +902,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
                 ).strip(),
                 "ping": as_int("ping"),
                 "score": as_int("score"),
+                "sessions": as_int("numvpnsessions") if as_int("numvpnsessions") is not None else as_int("sessions"),
                 "operator": str(server.get("operator") or "").strip(),
             }
         )
@@ -877,6 +922,7 @@ class Node:
     ping: int | None = None
     score: int | None = None
     operator: str = ""
+    sessions: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -887,6 +933,7 @@ class Node:
             "country_code": self.country_code,
             "ping": self.ping,
             "score": self.score,
+            "sessions": self.sessions,
         }
 
 
@@ -926,6 +973,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 ping=row.get("ping"),
                 score=row.get("score"),
                 operator=str(row.get("operator") or "").strip(),
+                sessions=row.get("sessions"),
             )
         )
     return nodes
@@ -1021,8 +1069,10 @@ def _make_result_stub(node: Node, *, error: str | None = None) -> dict[str, Any]
             "colo": None,
             "error": error,
             "worker_error": False,
+            "rate_limited": False,
             "residential": "unknown",
             "clean_score": None,
+            "attempts": 0,
         }
     )
     return result
@@ -1061,6 +1111,15 @@ def _build_result_from_payload(node: Node, payload: dict[str, Any]) -> dict[str,
     return result
 
 
+def _is_retryable_failure(result: dict[str, Any]) -> bool:
+    if result.get("success") or result.get("rate_limited"):
+        return False
+    err = str(result.get("error") or "").lower()
+    if not err:
+        return True
+    return not any(marker in err for marker in NON_RETRYABLE_ERROR_MARKERS)
+
+
 def _check_once(
     node: Node,
     session: requests.Session,
@@ -1074,6 +1133,8 @@ def _check_once(
         if response.status_code != 200:
             result["error"] = f"HTTP {response.status_code}"
             result["worker_error"] = True
+            if response.status_code == 429:
+                result["rate_limited"] = True
             return result
         return _build_result_from_payload(node, response.json())
     except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
@@ -1088,16 +1149,36 @@ def check_one(
     worker_base: str,
     timeout: float,
     retries: int = 0,
+    retry_delay: float = 1.5,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
+    if stop_event is not None and stop_event.is_set():
+        stub = _make_result_stub(node, error="Worker 限流保护，已跳过剩余检测")
+        stub["worker_error"] = True
+        stub["rate_limited"] = True
+        return stub
+
+    attempts = 1
     result = _check_once(node, session, worker_base, timeout)
+    if result.get("rate_limited") and stop_event is not None:
+        stop_event.set()
+        result["attempts"] = attempts
+        return result
+
     for _ in range(max(0, retries)):
-        if result.get("success"):
+        if result.get("success") or not _is_retryable_failure(result):
             break
-        err = str(result.get("error") or "")
-        if result.get("worker_error") and err.startswith("HTTP 4") and err != "HTTP 429":
+        if stop_event is not None and stop_event.is_set():
             break
-        time.sleep(1.5)
+        if retry_delay > 0:
+            time.sleep(retry_delay)
+        attempts += 1
         result = _check_once(node, session, worker_base, timeout)
+        if result.get("rate_limited") and stop_event is not None:
+            stop_event.set()
+            break
+
+    result["attempts"] = attempts
     return result
 
 
@@ -1110,6 +1191,7 @@ def check_all(
     results: list[dict[str, Any]] = []
     deadline = time.monotonic() + cfg.deadline_s
     thread_local = threading.local()
+    stop_event = threading.Event()
 
     def run_node(target: Node) -> dict[str, Any]:
         active = session
@@ -1119,7 +1201,14 @@ def check_all(
                 active = make_session(pool_size=1, retries=0)
                 thread_local.session = active
         if cfg.check_retries > 0:
-            return check_one(target, active, cfg.worker_base, cfg.check_timeout, retries=cfg.check_retries)
+            return check_one(
+                target,
+                active,
+                cfg.worker_base,
+                cfg.check_timeout,
+                retries=cfg.check_retries,
+                stop_event=stop_event,
+            )
         return check_one(target, active, cfg.worker_base, cfg.check_timeout)
 
     pool = ThreadPoolExecutor(max_workers=cfg.concurrency)
@@ -1149,6 +1238,8 @@ def check_all(
         future.cancel()
         results.append(_make_result_stub(node, error="整体检测超时，未完成"))
         timed_out += 1
+    if stop_event.is_set():
+        log("CLOUDFLARE WORKER", "检测到 HTTP 429 限流，已自动熔断剩余检测以保护免费额度")
     return results, timed_out
 
 
@@ -1366,16 +1457,34 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     return endpoints
 
 
+def _recv_http_sample(sock: socket.socket, limit: int = 4096) -> str:
+    chunks: list[bytes] = []
+    received = 0
+    while received < limit:
+        try:
+            data = sock.recv(min(2048, limit - received))
+        except socket.timeout:
+            break
+        if not data:
+            break
+        chunks.append(data)
+        received += len(data)
+        if b"colo=" in data.lower():
+            break
+    return b"".join(chunks).decode("utf-8", "ignore")
+
+
 def probe_one_edge(
     endpoint: str, timeout: float, check_host: str = ""
 ) -> tuple[str, int, bool, int | None]:
     """执行 TCP/TLS + /cdn-cgi/trace 校验，剔除失效或非 Cloudflare 优选入口。"""
     host, port = split_host_port(endpoint, 443)
     if _is_ip_literal(host):
-        sni = check_host if (check_host and not _is_ip_literal(check_host)) else ""
+        sni = check_host if (check_host and not _is_ip_literal(check_host)) else "cloudflare.com"
+        req_host = sni
     else:
         sni = host
-    req_host = sni or host
+        req_host = host
     req = (
         f"GET /cdn-cgi/trace HTTP/1.1\r\n"
         f"Host: {req_host}\r\n"
@@ -1391,15 +1500,18 @@ def probe_one_edge(
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-                with ctx.wrap_socket(sock, server_hostname=sni or None) as tls_sock:
+                with ctx.wrap_socket(sock, server_hostname=sni) as tls_sock:
                     tls_sock.sendall(req)
-                    raw = tls_sock.recv(2048).decode("utf-8", errors="ignore")
+                    raw = _recv_http_sample(tls_sock)
             else:
                 sock.sendall(req)
-                raw = sock.recv(2048).decode("utf-8", errors="ignore")
+                raw = _recv_http_sample(sock)
 
+        first_line = raw.splitlines()[0].lower() if raw else ""
         lower = raw.lower()
-        is_cf = ("colo=" in lower) or ("cf-ray:" in lower) or ("server: cloudflare" in lower)
+        is_cf = ("colo=" in lower) or (
+            "200 ok" in first_line and ("cf-ray:" in lower or "server: cloudflare" in lower)
+        )
         if not is_cf:
             return endpoint, port, False, None
         return endpoint, port, True, int((time.monotonic() - t0) * 1000)
@@ -1502,13 +1614,14 @@ def _display_path(path: str) -> str:
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
-    """排序权重：纯住宅 > 极净(clean>=80/未核验) > 稳节点(streak>=2) > 200ms延迟档位与源站Ping > 443优先。"""
+    """排序权重：纯住宅 > 极净(clean>=80/未核验) > 稳节点(streak>=2) > 200ms延迟档位与源站Ping > 负载(sessions) > 443优先。"""
     streak = int(node.get("streak") or 0)
     clean = node.get("clean_score")
     clean_val = int(clean) if isinstance(clean, int) else -1
     is_clean = clean is None or clean_val >= 80
     lat = node.get("latency_ms")
     ping = node.get("ping")
+    sessions = node.get("sessions")
     return (
         node.get("residential") != "residential",
         not is_clean,
@@ -1517,6 +1630,8 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
         (int(lat) // 200) if lat is not None else 0,
         ping is None,
         (int(ping) // 50) if ping is not None else 0,
+        sessions is None,
+        (int(sessions) // 30) if sessions is not None else 0,
         int(lat) if lat is not None else 0,
         -clean_val,
         -streak,
@@ -1535,6 +1650,7 @@ def build_outputs(
     prev_streaks: dict[tuple[str, int], int] | None = None,
     session: requests.Session | None = None,
     cfg: Config | None = None,
+    worker_requests: int = 0,
 ) -> dict[str, Any]:
     available = [r for r in results if r.get("success")]
     if available:
@@ -1573,6 +1689,7 @@ def build_outputs(
         "success": len(available),
         "failed": len(results) - len(available),
         "worker_errors": sum(1 for r in results if r.get("worker_error")),
+        "worker_requests": worker_requests,
         "timed_out": timed_out,
         "countries": len(countries),
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
@@ -1650,10 +1767,30 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             streak = int(node.get("streak") or 0)
             tag = f"住宅-稳×{streak}" if streak >= 2 else "住宅"
             line_suffix = f"-线路{line_num}" if line_num >= 2 else ""
-            for k in range(1, copies + 1):
-                entry = edge_hosts[index % len(edge_hosts)]
+
+            # 优先为同一节点挑选不同主机名的入口，避免 443/8443 绑定同一域名导致单点同时失效
+            used_hosts: set[str] = set()
+            picked_entries: list[str] = []
+            scanned = 0
+            while len(picked_entries) < copies and scanned < len(edge_hosts):
+                candidate = edge_hosts[index % len(edge_hosts)]
                 index += 1
-                edge_suffix = f"-线{k}" if copies > 1 else ""
+                scanned += 1
+                cand_host, _ = split_host_port(candidate, 443)
+                if cand_host not in used_hosts:
+                    used_hosts.add(cand_host)
+                    picked_entries.append(candidate)
+
+            fallback_scanned = 0
+            while len(picked_entries) < copies and fallback_scanned < len(edge_hosts):
+                candidate = edge_hosts[index % len(edge_hosts)]
+                index += 1
+                fallback_scanned += 1
+                if candidate not in picked_entries:
+                    picked_entries.append(candidate)
+
+            for k, entry in enumerate(picked_entries, start=1):
+                edge_suffix = f"-线{k}" if len(picked_entries) > 1 else ""
                 remark = f"{name}-{tag}-{counter:02d}{line_suffix}{edge_suffix}"
                 lines.append(f"{entry}#{sanitize_remark(remark)}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
@@ -1666,6 +1803,18 @@ def atomic_write_text(path: str, text: str) -> None:
     with open(temp_path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
     os.replace(temp_path, path)
+
+
+def verify_public_outputs(artifacts: dict[str, str], cfg: Config) -> None:
+    """扫描待发布产物，防止误将私密凭据或 Worker 域名写入公开目录。"""
+    worker_host = (urlsplit(cfg.worker_base).hostname or "").strip().lower()
+    check_worker_leak = bool(worker_host and not _is_loopback_url(cfg.worker_base))
+    for name, content in artifacts.items():
+        for pattern in _FORBIDDEN_PUBLIC_PATTERNS:
+            if pattern.search(content):
+                raise ConfigError(f"公开产物 {name} 命中敏感凭据特征，已中止写入")
+        if check_worker_leak and worker_host in content.lower():
+            raise ConfigError(f"公开产物 {name} 包含 Worker 域名，已中止写入")
 
 
 def write_outputs(
@@ -1692,7 +1841,12 @@ def write_outputs(
             ".then(d=>document.getElementById('out').textContent=JSON.stringify(d.stats,null,2))"
             ".catch(e=>document.getElementById('out').textContent='加载失败: '+e)</script></html>"
         )
-    atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    data_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    verify_public_outputs(
+        {"data.json": data_json, "index.html": page_html, "nodes.txt": nodes_text},
+        cfg,
+    )
+    atomic_write_text(data_path, data_json)
     atomic_write_text(html_path, page_html)
     atomic_write_text(nodes_path, nodes_text)
     return data_path, html_path, nodes_path, nodes_text
@@ -1710,6 +1864,12 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         f"| 已检测 | {stats['checked']} |\n",
         f"| 可用 | {stats['success']} |\n",
         f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
+        (
+            f"| Worker 请求数 | {stats['worker_requests']}（占 CF 日免费额 "
+            f"{stats['worker_requests'] / CF_FREE_DAILY_REQUESTS:.2%}）|\n"
+            if stats.get("worker_requests")
+            else ""
+        ),
         f"| 国家/地区 | {stats['countries']} |\n",
         f"| 住宅 / 机房 / 未知 | {stats['residential_est']}（稳定 {stats.get('stable_residential', 0)} · 极净 {stats.get('clean_residential', 0)}）/ {stats['datacenter_est']} / {stats['unknown_est']} |\n",
         f"| 活跃优选入口 | {stats.get('edge_alive', 0)} / {stats.get('edge_total', 0)} |\n",
@@ -1833,6 +1993,7 @@ def main() -> None:
                 f"{cfg.min_prev_keep_ratio:.1%}，疑为检测端/Runner 异常，本次不发布（保留上一次产物）",
             )
 
+    worker_requests = sum(int(r.get("attempts") or 0) for r in results) if backend == "worker" else 0
     data = build_outputs(
         results=results,
         raw_count=raw_count,
@@ -1843,6 +2004,7 @@ def main() -> None:
         prev_streaks=prev_streaks,
         session=session,
         cfg=cfg,
+        worker_requests=worker_requests,
     )
 
     edge_stats: dict[str, int] = {}

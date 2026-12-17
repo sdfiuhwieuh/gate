@@ -78,9 +78,9 @@ GitHub Actions (手动或 cron)
 | `PROBE_EDGES` | `1` | 导出前对入口池执行 `/cdn-cgi/trace` 真 Cloudflare 探活与测速排序（设 `0` 关闭）|
 | `EDGE_PROBE_TIMEOUT` | `3.5` | 单个入口探活超时（秒）|
 | `EDGE_PER_NODE` | `2` | 每个住宅节点轮换分配的优选入口数（如 `2` 会输出 `-线1`、`-线2` 互为备份）|
-| `OPTIMAL_API` | 空 | 可选外部优选 API（默认关闭，仅用静态实测池；配置后最多补充前 4 个非重复端点） |
+| `OPTIMAL_API` | 空（工作流配三网接口）| 可选外部优选 API（最多补充前 4 个非重复端点并统一经 CF 探活验证） |
 | `PUBLIC_DIR` | `./public` | 产物目录 |
-| `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 双镜像 | 节点数据源（`VPNGATE_MIRROR` 支持逗号分隔 JSON/CSV），设空可禁用 |
+| `VPNGATE_API` / `VPNGATE_WEB` / `VPNGATE_MIRROR` | 官方 API / 网页 / 三镜像 | 节点数据源（`VPNGATE_MIRROR` 支持逗号分隔 JSON/CSV），设空可禁用 |
 | `PREV_DATA_URL` | 自动推导 | 上轮 `data.json` 地址，用于复测保留历史在线住宅节点；设为空可关闭 |
 | `NODES_URL` | 自动推导 | 仅用于日志展示与推导 `PREV_DATA_URL`；默认按 `GITHUB_REPOSITORY` 推导 |
 
