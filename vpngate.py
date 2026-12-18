@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
@@ -436,7 +436,8 @@ class Config:
     include_countries: tuple[str, ...] = ()
     check_mode: str = "worker"
     ip_api_url: str = ""
-    min_clean_score: int = 0
+    min_clean_score: int = 80
+    min_streak: int = 2
     retry_443: bool = True
     min_prev_keep_ratio: float = 0.25
     local_check_script: str = DEFAULT_LOCAL_CHECK_SCRIPT
@@ -494,7 +495,8 @@ class Config:
             include_countries=include_countries,
             check_mode=check_mode,
             ip_api_url=os.environ.get("IP_API_URL", DEFAULT_IP_API_URL).strip(),
-            min_clean_score=_env_int("MIN_CLEAN_SCORE", 0),
+            min_clean_score=_env_int("MIN_CLEAN_SCORE", 80),
+            min_streak=_env_int("MIN_STREAK", 2),
             retry_443=_env_bool("RETRY_443", True),
             min_prev_keep_ratio=_env_float("MIN_PREV_KEEP_RATIO", 0.25, minimum=0.0),
             local_check_script=os.environ.get("LOCAL_CHECK_SCRIPT", DEFAULT_LOCAL_CHECK_SCRIPT).strip()
@@ -1606,6 +1608,16 @@ def sanitize_remark(text: str) -> str:
     return re.sub(r"[#$\r\n]", "", text).strip() or "节点"
 
 
+def country_flag(code: str) -> str:
+    """将两位国家代码转换为国旗 Emoji（如 JP -> 🇯🇵，UK 规范为 GB）。"""
+    normalized = (code or "").strip().upper()
+    if normalized == "UK":
+        normalized = "GB"
+    if len(normalized) != 2 or not ("A" <= normalized[0] <= "Z" and "A" <= normalized[1] <= "Z"):
+        return ""
+    return chr(0x1F1E6 + ord(normalized[0]) - ord("A")) + chr(0x1F1E6 + ord(normalized[1]) - ord("A"))
+
+
 def _display_path(path: str) -> str:
     try:
         return os.path.relpath(path, REPO_DIR)
@@ -1734,6 +1746,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         if cfg.include_countries and code.upper() not in cfg.include_countries:
             continue
         name = COUNTRY_ZH.get(code) or group.get("name") or code
+        label = f"{name}{country_flag(code)}"
         residential = sorted(
             (n for n in group["nodes"] if n.get("residential") == "residential"),
             key=_node_sort_key,
@@ -1742,6 +1755,9 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         for node in residential:
             if cfg.max_residential_per_country > 0 and counter >= cfg.max_residential_per_country:
                 break
+            streak = int(node.get("streak") or 0)
+            if cfg.min_streak > 0 and streak < cfg.min_streak:
+                continue
             clean = node.get("clean_score")
             if cfg.min_clean_score > 0 and isinstance(clean, int) and clean < cfg.min_clean_score:
                 continue
@@ -1791,7 +1807,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
 
             for k, entry in enumerate(picked_entries, start=1):
                 edge_suffix = f"-线{k}" if len(picked_entries) > 1 else ""
-                remark = f"{name}-{tag}-{counter:02d}{line_suffix}{edge_suffix}"
+                remark = f"{label}-{tag}-{counter:02d}{line_suffix}{edge_suffix}"
                 lines.append(f"{entry}#{sanitize_remark(remark)}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -2010,8 +2026,11 @@ def main() -> None:
     edge_stats: dict[str, int] = {}
     edge_hosts = get_combined_edge_hosts(cfg, session, edge_stats=edge_stats)
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    if not nodes_text.strip() and cfg.min_streak > 0 and cfg.prev_data_url and not prev_streaks:
+        log("RESULT", "未获取到历史在线记录，本轮暂放宽 MIN_STREAK=0 以生成初始订阅")
+        nodes_text = build_nodes_text(data, edge_hosts, replace(cfg, min_streak=0))
     if not nodes_text.strip():
-        die("RESULT", "没有可用的住宅节点，本次不发布（保留上一次产物）")
+        die("RESULT", "没有可用的稳+极净住宅节点，本次不发布（保留上一次产物）")
 
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     data["stats"]["edge_total"] = edge_stats.get("edge_total", len(edge_hosts))

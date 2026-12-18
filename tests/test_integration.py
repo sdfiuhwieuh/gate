@@ -160,6 +160,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("EDGE_HOSTS", "edge.example.com:443")
     monkeypatch.setenv("IP_API_URL", "")
     monkeypatch.setenv("MIN_CLEAN_SCORE", "0")
+    monkeypatch.setenv("MIN_STREAK", "0")
     monkeypatch.setenv("MAX_LATENCY_MS", "0")
     monkeypatch.setenv("RETRY_443", "0")
     monkeypatch.setenv("CHECK_RETRIES", "0")
@@ -197,7 +198,7 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
     assert nodes_text.strip() == (
-        "edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-vpn-1.opengw.net:443"
+        "edge.example.com:443#日本🇯🇵-住宅-01$sstp://vpn:vpn@public-vpn-1.opengw.net:443"
     )
 
     html = (tmp_path / "public" / "index.html").read_text(encoding="utf-8")
@@ -283,7 +284,7 @@ def test_main_merges_api_web_mirror_and_prev_residential(server, monkeypatch, tm
     assert "vpn-web.opengw.net:995" in nodes_text
     assert "vpn-mirror.opengw.net:443" in nodes_text
     assert "public-csvm.opengw.net:443" in nodes_text
-    assert "美国-住宅-稳×2-01$sstp://vpn:vpn@vpn-prev.opengw.net:1443" in nodes_text
+    assert "美国🇺🇸-住宅-稳×2-01$sstp://vpn:vpn@vpn-prev.opengw.net:1443" in nodes_text
     assert "vpn-prev-dc.opengw.net" not in nodes_text
 
     data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
@@ -336,8 +337,8 @@ def test_main_dedupes_same_ip_port_and_labels_extra_line_in_nodes_txt(server, mo
 
     lines = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8").strip().splitlines()
     assert lines == [
-        "edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-b.opengw.net:443",
-        "edge.example.com:443#日本-住宅-02-线路2$sstp://vpn:vpn@public-a.opengw.net:995",
+        "edge.example.com:443#日本🇯🇵-住宅-01$sstp://vpn:vpn@public-b.opengw.net:443",
+        "edge.example.com:443#日本🇯🇵-住宅-02-线路2$sstp://vpn:vpn@public-a.opengw.net:995",
     ]
 
 
@@ -457,7 +458,7 @@ def test_main_default_min_clean_score_filters_proxy_public_vpn_and_hosting(serve
     vpngate.main()
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
-    assert nodes_text.strip() == "edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@vpn-clean.opengw.net:443"
+    assert nodes_text.strip() == "edge.example.com:443#日本🇯🇵-住宅-01$sstp://vpn:vpn@vpn-clean.opengw.net:443"
     data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
     assert data["stats"]["clean_residential"] == 1
     assert data["stats"]["residential_est"] == 3
@@ -585,3 +586,97 @@ def test_derive_nodes_url_uses_github_repository(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "someone/gate")
     monkeypatch.delenv("NODES_URL", raising=False)
     assert vpngate.derive_nodes_url() == "https://someone.github.io/gate/nodes.txt"
+
+
+def test_main_outputs_only_steady_and_clean_when_enabled(server, monkeypatch, tmp_path):
+    cfg1 = b64("proto tcp\nremote 203.0.113.81 443\n")
+    cfg2 = b64("proto tcp\nremote 203.0.113.82 443\n")
+    cfg3 = b64("proto tcp\nremote 203.0.113.83 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"steady-clean,203.0.113.81,1000,10,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg1}",
+            f"steady-dirty,203.0.113.82,900,15,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg2}",
+            f"fresh-clean,203.0.113.83,800,20,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg3}",
+            "*",
+        ]
+    )
+    prev_data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "Japan",
+                "nodes": [
+                    {"host": "steady-clean.opengw.net", "port": 443, "residential": "residential", "streak": 2},
+                    {"host": "steady-dirty.opengw.net", "port": 443, "residential": "residential", "streak": 3},
+                ],
+            }
+        }
+    }
+
+    def payload_for(request_path: str) -> dict:
+        if "steady-clean" in request_path:
+            return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.81"}}
+        if "steady-dirty" in request_path:
+            return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.82"}}
+        return {**CHECK_OK, "exit": {**CHECK_OK["exit"], "ip": "198.51.100.83"}}
+
+    def ipa_handler(items):
+        return [
+            {
+                "status": "success",
+                "query": item["query"],
+                "proxy": item["query"] == "198.51.100.82",
+                "hosting": False,
+                "mobile": False,
+                "isp": "ISP",
+                "org": "ORG",
+                "as": "AS",
+            }
+            for item in items
+        ]
+
+    base = server(csv_body, payload_for, prev_data=prev_data, ipa_handler=ipa_handler)
+    prepare_env(
+        monkeypatch,
+        base,
+        tmp_path / "public",
+        PREV_DATA_URL=f"{base}/prev.json",
+        IP_API_URL=f"{base}/ip-api",
+        MIN_CLEAN_SCORE="80",
+        MIN_STREAK="2",
+    )
+
+    vpngate.main()
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert nodes_text.strip() == (
+        "edge.example.com:443#日本🇯🇵-住宅-稳×3-01$sstp://vpn:vpn@steady-clean.opengw.net:443"
+    )
+
+
+def test_main_bootstraps_when_prev_data_missing_and_min_streak_enabled(server, monkeypatch, tmp_path):
+    cfg1 = b64("proto tcp\nremote 203.0.113.90 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"vpn-clean,203.0.113.90,1000,10,1000000,Japan,JP,1,1,1,1,2weeks,op,,{cfg1}",
+            "*",
+        ]
+    )
+    base = server(csv_body, CHECK_OK)
+    prepare_env(
+        monkeypatch,
+        base,
+        tmp_path / "public",
+        PREV_DATA_URL=f"{base}/missing-prev.json",
+        MIN_CLEAN_SCORE="80",
+        MIN_STREAK="2",
+    )
+
+    vpngate.main()
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert "vpn-clean.opengw.net:443" in nodes_text

@@ -34,6 +34,7 @@ def make_config(**overrides):
         probe_edges=False,
         check_retries=0,
         edge_per_node=1,
+        min_streak=0,
     )
     values.update(overrides)
     return vpngate.Config(**values)
@@ -305,7 +306,7 @@ def test_build_nodes_text_only_residential_and_respects_cap():
     text = vpngate.build_nodes_text(sample_data(), ["a.example.com:443"], cfg)
     lines = text.strip().splitlines()
     assert lines == [
-        "a.example.com:443#日本-住宅-01$sstp://vpn:vpn@a.opengw.net:443"
+        "a.example.com:443#日本🇯🇵-住宅-01$sstp://vpn:vpn@a.opengw.net:443"
     ]
 
 
@@ -404,8 +405,8 @@ def test_build_outputs_and_nodes_text_prioritize_stable_streak_nodes():
     text = vpngate.build_nodes_text(data, ["edge.example.com:443"], make_config())
     lines = text.strip().splitlines()
     assert lines == [
-        "edge.example.com:443#日本-住宅-稳×3-01$sstp://vpn:vpn@steady.opengw.net:995",
-        "edge.example.com:443#日本-住宅-02$sstp://vpn:vpn@fresh.opengw.net:443",
+        "edge.example.com:443#日本🇯🇵-住宅-稳×3-01$sstp://vpn:vpn@steady.opengw.net:995",
+        "edge.example.com:443#日本🇯🇵-住宅-02$sstp://vpn:vpn@fresh.opengw.net:443",
     ]
 
 
@@ -492,9 +493,9 @@ def test_build_nodes_text_dedupes_same_ip_port_and_labels_extra_lines():
     text = vpngate.build_nodes_text(data, ["e.example.com:443"], cfg)
     lines = text.strip().splitlines()
     assert lines == [
-        "e.example.com:443#日本-住宅-稳×2-01$sstp://vpn:vpn@dup-443.opengw.net:443",
-        "e.example.com:443#日本-住宅-稳×2-02-线路2$sstp://vpn:vpn@dup-highport.opengw.net:995",
-        "e.example.com:443#日本-住宅-03$sstp://vpn:vpn@distinct.opengw.net:443",
+        "e.example.com:443#日本🇯🇵-住宅-稳×2-01$sstp://vpn:vpn@dup-443.opengw.net:443",
+        "e.example.com:443#日本🇯🇵-住宅-稳×2-02-线路2$sstp://vpn:vpn@dup-highport.opengw.net:995",
+        "e.example.com:443#日本🇯🇵-住宅-03$sstp://vpn:vpn@distinct.opengw.net:443",
     ]
 
 
@@ -517,9 +518,9 @@ def test_build_nodes_text_uses_entry_ip_fallback_and_numbers_multiple_ports():
     text = vpngate.build_nodes_text(data, ["e.example.com:443"], make_config())
     lines = text.strip().splitlines()
     assert lines == [
-        "e.example.com:443#日本-住宅-01$sstp://vpn:vpn@a.opengw.net:443",
-        "e.example.com:443#日本-住宅-02-线路2$sstp://vpn:vpn@c.opengw.net:995",
-        "e.example.com:443#日本-住宅-03-线路3$sstp://vpn:vpn@d.opengw.net:1697",
+        "e.example.com:443#日本🇯🇵-住宅-01$sstp://vpn:vpn@a.opengw.net:443",
+        "e.example.com:443#日本🇯🇵-住宅-02-线路2$sstp://vpn:vpn@c.opengw.net:995",
+        "e.example.com:443#日本🇯🇵-住宅-03-线路3$sstp://vpn:vpn@d.opengw.net:1697",
     ]
 
 
@@ -584,10 +585,10 @@ def test_build_nodes_text_multi_edge_per_node_with_multi_port_suffix():
     cfg = make_config(edge_per_node=2)
     text = vpngate.build_nodes_text(data, ["e1.example.com:443", "e2.example.com:8443"], cfg)
     assert text.strip().splitlines() == [
-        "e1.example.com:443#日本-住宅-01-线1$sstp://vpn:vpn@a.opengw.net:443",
-        "e2.example.com:8443#日本-住宅-01-线2$sstp://vpn:vpn@a.opengw.net:443",
-        "e1.example.com:443#日本-住宅-02-线路2-线1$sstp://vpn:vpn@b.opengw.net:995",
-        "e2.example.com:8443#日本-住宅-02-线路2-线2$sstp://vpn:vpn@b.opengw.net:995",
+        "e1.example.com:443#日本🇯🇵-住宅-01-线1$sstp://vpn:vpn@a.opengw.net:443",
+        "e2.example.com:8443#日本🇯🇵-住宅-01-线2$sstp://vpn:vpn@a.opengw.net:443",
+        "e1.example.com:443#日本🇯🇵-住宅-02-线路2-线1$sstp://vpn:vpn@b.opengw.net:995",
+        "e2.example.com:8443#日本🇯🇵-住宅-02-线路2-线2$sstp://vpn:vpn@b.opengw.net:995",
     ]
 
 
@@ -678,8 +679,8 @@ def test_build_nodes_text_prefers_distinct_edge_host_per_node():
     cfg = make_config(edge_per_node=2)
     text = vpngate.build_nodes_text(data, ["same.example.com:443", "same.example.com:8443", "other.example.com:8443"], cfg)
     assert text.strip().splitlines() == [
-        "same.example.com:443#日本-住宅-01-线1$sstp://vpn:vpn@a.opengw.net:443",
-        "other.example.com:8443#日本-住宅-01-线2$sstp://vpn:vpn@a.opengw.net:443",
+        "same.example.com:443#日本🇯🇵-住宅-01-线1$sstp://vpn:vpn@a.opengw.net:443",
+        "other.example.com:8443#日本🇯🇵-住宅-01-线2$sstp://vpn:vpn@a.opengw.net:443",
     ]
 
 
@@ -877,17 +878,19 @@ def test_check_via_local_parses_node_output(tmp_path):
     assert results[0]["latency_ms"] == 88
 
 
-def test_config_load_defaults_unrestricted_and_local_mode(monkeypatch):
+def test_config_load_defaults_steady_clean_and_local_mode(monkeypatch):
     monkeypatch.delenv("CHECK_WORKER", raising=False)
     monkeypatch.delenv("DOMAIN", raising=False)
     monkeypatch.delenv("MIN_CLEAN_SCORE", raising=False)
+    monkeypatch.delenv("MIN_STREAK", raising=False)
     monkeypatch.delenv("MAX_LATENCY_MS", raising=False)
     monkeypatch.delenv("OPTIMAL_API", raising=False)
     monkeypatch.setenv("CHECK_MODE", "local")
     cfg = vpngate.Config.load()
     assert cfg.check_mode == "local"
     assert cfg.worker_base == ""
-    assert cfg.min_clean_score == 0
+    assert cfg.min_clean_score == 80
+    assert cfg.min_streak == 2
     assert cfg.max_latency_ms == 0
     assert cfg.max_residential_per_country == 0
     assert cfg.include_countries == ()
@@ -896,6 +899,35 @@ def test_config_load_defaults_unrestricted_and_local_mode(monkeypatch):
     assert cfg.check_retries == 1
     assert cfg.edge_per_node == 2
     assert cfg.probe_edges is True
+
+
+def test_build_nodes_text_filters_min_streak_and_min_clean_score():
+    data = {
+        "countries": {
+            "JP": {
+                "code": "JP",
+                "name": "日本",
+                "residential": 3,
+                "nodes": [
+                    {"host": "steady-clean.opengw.net", "port": 443, "residential": "residential", "latency_ms": 100, "streak": 3, "clean_score": 100},
+                    {"host": "steady-dirty.opengw.net", "port": 443, "residential": "residential", "latency_ms": 50, "streak": 4, "clean_score": 65},
+                    {"host": "fresh-clean.opengw.net", "port": 443, "residential": "residential", "latency_ms": 30, "streak": 1, "clean_score": 100},
+                ],
+            }
+        }
+    }
+    cfg = make_config(min_streak=2, min_clean_score=80)
+    text = vpngate.build_nodes_text(data, ["e.example.com:443"], cfg)
+    assert text.strip().splitlines() == [
+        "e.example.com:443#日本🇯🇵-住宅-稳×3-01$sstp://vpn:vpn@steady-clean.opengw.net:443"
+    ]
+
+
+def test_country_flag_helper():
+    assert vpngate.country_flag("jp") == "🇯🇵"
+    assert vpngate.country_flag("UK") == "🇬🇧"
+    assert vpngate.country_flag("??") == ""
+    assert vpngate.country_flag("") == ""
 
 
 def test_build_nodes_text_filters_max_latency_ms():

@@ -172,6 +172,13 @@
           .replace(/'/g, '&#39;');
       }
 
+      function countryFlag(code) {
+        var c = String(code || '').trim().toUpperCase();
+        if (c === 'UK') c = 'GB';
+        if (!/^[A-Z]{2}$/.test(c)) return '';
+        return String.fromCodePoint(0x1F1E6 + c.charCodeAt(0) - 65, 0x1F1E6 + c.charCodeAt(1) - 65);
+      }
+
       function toast(message) {
         var el = document.getElementById('toast');
         el.textContent = message;
@@ -275,8 +282,9 @@
           var resCount = entry.resCount;
           var dcCount = nodes.filter(function (n) { return n.residential === 'datacenter'; }).length;
           var name = g.name || g.code || '未知';
+          var flag = countryFlag(g.code);
           html += '<section class="country"><div class="country-head">' +
-            '<strong>' + esc(name) + '</strong>' +
+            '<strong>' + esc(name) + (flag ? ' ' + flag : '') + '</strong>' +
             '<span class="pill">' + esc(g.code || '??') + '</span>' +
             '<span class="pill">共 ' + esc(nodes.length) + ' 个</span>' +
             '<span class="pill res">住宅 ' + esc(resCount) + '</span>' +

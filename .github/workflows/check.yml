@@ -90,7 +90,8 @@ jobs:
           INCLUDE_COUNTRIES: ${{ vars.INCLUDE_COUNTRIES || '' }}
           MAX_RESIDENTIAL_PER_COUNTRY: ${{ vars.MAX_RESIDENTIAL_PER_COUNTRY || '0' }}
           MAX_LATENCY_MS: ${{ vars.MAX_LATENCY_MS || '0' }}
-          MIN_CLEAN_SCORE: ${{ vars.MIN_CLEAN_SCORE || '0' }}
+          MIN_CLEAN_SCORE: ${{ vars.MIN_CLEAN_SCORE || '80' }}
+          MIN_STREAK: ${{ vars.MIN_STREAK || '2' }}
           CHECK_RETRIES: ${{ vars.CHECK_RETRIES || '1' }}
           EDGE_PER_NODE: ${{ vars.EDGE_PER_NODE || '2' }}
           OPTIMAL_API: ${{ vars.OPTIMAL_API || 'https://cf.090227.xyz/cmcc?ips=2&port=443,https://cf.090227.xyz/ct?ips=1&port=443,https://cf.090227.xyz/cu?ips=1&port=443' }}
