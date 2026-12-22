@@ -78,32 +78,27 @@ DEFAULT_LOCAL_CHECK_SCRIPT = os.path.join(REPO_DIR, "sstp_check.mjs")
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
-# 静态优选入口池（443 + 8443 Cloudflare/SaaS 域名为主，附 IPv4 兜底；运行前自动探活排序）
+# 默认只收低延迟东亚住宅节点；可通过 INCLUDE_COUNTRIES=ALL 放开全部国家
+DEFAULT_INCLUDE_COUNTRIES = "JP,KR,HK,SG,TW"
+
+# 静态优选入口池（仅 443 端口、剔除国内易阻断/高风控第三方域名，降低测速红一片概率；运行前自动探活排序）
 DEFAULT_EDGE_HOSTS = [
     "www.cloudflare-cn.com:443",
-    "saas.sin.fan:8443",
-    "store.ubi.com:443",
-    "www.wto.org:8443",
-    "mfa.gov.ua:443",
-    "www.dbs.com.sg:8443",
     "saas.sin.fan:443",
-    "openai.com:8443",
-    "www.shopify.com:443",
-    "cf.vvhan.com:8443",
+    "store.ubi.com:443",
     "www.wto.org:443",
-    "cdn.7zz.cn:8443",
-    "www.visa.com.sg:443",
-    "cf.468123.xyz:8443",
-    "cf.0sm.com:443",
-    "cf2.996616.xyz:8443",
+    "www.dbs.com.sg:443",
+    "www.shopify.com:443",
     "cf.vvhan.com:443",
-    "auto.dolby.dpdns.org:8443",
     "cdn.7zz.cn:443",
-    "bbs.alipansou.com:8443",
+    "www.visa.com.sg:443",
+    "cf.468123.xyz:443",
+    "cf.0sm.com:443",
+    "cf2.996616.xyz:443",
+    "auto.dolby.dpdns.org:443",
     "p.etime.vip:443",
-    "img.856518.xyz:8443",
+    "img.856518.xyz:443",
     "cdn.204910.best:443",
-    "ahrefs.com:8443",
     "cf.nyanya.moe:443",
     "cf.877774.xyz:443",
     "cdn.ctn32.us.kg:443",
@@ -113,7 +108,6 @@ DEFAULT_EDGE_HOSTS = [
     "cf.090227.xyz:443",
     "cdns.doon.eu.org:443",
     "time.is:443",
-    "cmcc.vvvv.ee:443",
     "172.64.145.198:443",
     "172.64.155.7:443",
 ]
@@ -466,7 +460,7 @@ class Config:
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
 
-        raw_countries = os.environ.get("INCLUDE_COUNTRIES", "").strip()
+        raw_countries = os.environ.get("INCLUDE_COUNTRIES", DEFAULT_INCLUDE_COUNTRIES).strip()
         if raw_countries.upper() in ("ALL", "*"):
             raw_countries = ""
         include_countries = tuple(
@@ -501,11 +495,11 @@ class Config:
             min_prev_keep_ratio=_env_float("MIN_PREV_KEEP_RATIO", 0.25, minimum=0.0),
             local_check_script=os.environ.get("LOCAL_CHECK_SCRIPT", DEFAULT_LOCAL_CHECK_SCRIPT).strip()
             or DEFAULT_LOCAL_CHECK_SCRIPT,
-            max_latency_ms=_env_int("MAX_LATENCY_MS", 0),
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 3500),
             probe_edges=_env_bool("PROBE_EDGES", True),
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             check_retries=_env_int("CHECK_RETRIES", 1),
-            edge_per_node=_env_int("EDGE_PER_NODE", 2, minimum=1),
+            edge_per_node=_env_int("EDGE_PER_NODE", 1, minimum=1),
         )
 
 
@@ -1540,21 +1534,16 @@ def probe_edge_hosts(endpoints: list[str], timeout: float, check_host: str = "")
 
     alive_443.sort(key=lambda x: x[0])
     alive_other.sort(key=lambda x: x[0])
-    interleaved: list[str] = []
-    for i in range(max(len(alive_443), len(alive_other))):
-        if i < len(alive_443):
-            interleaved.append(alive_443[i][1])
-        if i < len(alive_other):
-            interleaved.append(alive_other[i][1])
+    ordered = [ep for _, ep in alive_443] + [ep for _, ep in alive_other]
 
     log(
         "EDGE POOL",
-        f"真 CF 优选探活: 候选 {len(endpoints)} -> 可用 {len(interleaved)} "
+        f"真 CF 优选探活: 候选 {len(endpoints)} -> 可用 {len(ordered)} "
         f"(443端口 {len(alive_443)} / 其他端口 {len(alive_other)})",
     )
     if failed:
         log("EDGE POOL", f"失效/非CF优选入口 ({len(failed)}): {', '.join(sorted(failed))}")
-    return interleaved
+    return ordered
 
 
 def get_combined_edge_hosts(

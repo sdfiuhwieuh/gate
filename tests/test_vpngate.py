@@ -524,13 +524,14 @@ def test_build_nodes_text_uses_entry_ip_fallback_and_numbers_multiple_ports():
     ]
 
 
-def test_default_edge_hosts_uses_domains_and_alternates_ports():
+def test_default_edge_hosts_uses_clean_443_only():
     assert all(not h.startswith("[") for h in vpngate.DEFAULT_EDGE_HOSTS)
-    assert any(h.endswith(":443") for h in vpngate.DEFAULT_EDGE_HOSTS)
-    assert any(h.endswith(":8443") for h in vpngate.DEFAULT_EDGE_HOSTS)
+    assert all(h.endswith(":443") for h in vpngate.DEFAULT_EDGE_HOSTS)
+    blocked = ("openai.com", "mfa.gov.ua", "ahrefs.com", "bbs.alipansou.com", "cmcc.vvvv.ee")
+    assert all(not any(b in h for b in blocked) for h in vpngate.DEFAULT_EDGE_HOSTS)
 
 
-def test_probe_edge_hosts_filters_dead_and_interleaves_ports(monkeypatch):
+def test_probe_edge_hosts_filters_dead_and_prefers_443(monkeypatch):
     def fake_probe(ep, timeout, check_host=""):
         mapping = {
             "slow443.example.com:443": ("slow443.example.com:443", 443, True, 120),
@@ -552,8 +553,8 @@ def test_probe_edge_hosts_filters_dead_and_interleaves_ports(monkeypatch):
     )
     assert result == [
         "fast443.example.com:443",
-        "fast8443.example.com:8443",
         "slow443.example.com:443",
+        "fast8443.example.com:8443",
     ]
 
 
@@ -885,19 +886,21 @@ def test_config_load_defaults_steady_clean_and_local_mode(monkeypatch):
     monkeypatch.delenv("MIN_STREAK", raising=False)
     monkeypatch.delenv("MAX_LATENCY_MS", raising=False)
     monkeypatch.delenv("OPTIMAL_API", raising=False)
+    monkeypatch.delenv("INCLUDE_COUNTRIES", raising=False)
+    monkeypatch.delenv("EDGE_PER_NODE", raising=False)
     monkeypatch.setenv("CHECK_MODE", "local")
     cfg = vpngate.Config.load()
     assert cfg.check_mode == "local"
     assert cfg.worker_base == ""
     assert cfg.min_clean_score == 80
     assert cfg.min_streak == 2
-    assert cfg.max_latency_ms == 0
+    assert cfg.max_latency_ms == 3500
     assert cfg.max_residential_per_country == 0
-    assert cfg.include_countries == ()
+    assert cfg.include_countries == ("JP", "KR", "HK", "SG", "TW")
     assert cfg.optimal_api == ""
     assert cfg.retry_443 is True
     assert cfg.check_retries == 1
-    assert cfg.edge_per_node == 2
+    assert cfg.edge_per_node == 1
     assert cfg.probe_edges is True
 
 

@@ -165,6 +165,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("RETRY_443", "0")
     monkeypatch.setenv("CHECK_RETRIES", "0")
     monkeypatch.setenv("EDGE_PER_NODE", "1")
+    monkeypatch.setenv("INCLUDE_COUNTRIES", "ALL")
     monkeypatch.setenv("MIN_PREV_KEEP_RATIO", "0")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
     monkeypatch.setenv("CHECK_TIMEOUT", "5")
@@ -173,7 +174,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "INCLUDE_COUNTRIES", "LOCAL_CHECK_SCRIPT"):
+    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "LOCAL_CHECK_SCRIPT"):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
