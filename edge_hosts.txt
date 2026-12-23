@@ -1,0 +1,9 @@
+# 由 probe_edges.py 于 2026-12-23 14:57 本机实测生成（保留顺序，gate Actions 仅探活不重排）
+img.856518.xyz:443  # SIN 137ms
+cf.vvhan.com:443  # SIN 144ms
+www.shopify.com:443  # SIN 145ms
+cdns.doon.eu.org:443  # SIN 146ms
+www.dbs.com.sg:443  # SIN 151ms
+www.wto.org:443  # SIN 152ms
+cf.nyanya.moe:443  # NRT 153ms
+cf.468123.xyz:443  # SIN 154ms
