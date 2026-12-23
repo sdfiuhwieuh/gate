@@ -74,6 +74,7 @@ DEFAULT_IP_API_URL = (
     "http://ip-api.com/batch?fields=status,query,countryCode,isp,org,as,asname,mobile,proxy,hosting"
 )
 DEFAULT_LOCAL_CHECK_SCRIPT = os.path.join(REPO_DIR, "sstp_check.mjs")
+DEFAULT_EDGE_HOSTS_FILE = os.path.join(REPO_DIR, "edge_hosts.txt")
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -434,6 +435,7 @@ class Config:
     edge_probe_timeout: float = 3.5
     check_retries: int = 1
     edge_per_node: int = 2
+    preserve_edge_order: bool = False
 
     @classmethod
     def load(cls) -> "Config":
@@ -447,10 +449,16 @@ class Config:
         else:
             worker_base = ""
 
+        preserve_edge_order = False
         static_raw = os.environ.get("HOSTS_ENTRY", "").strip()
         if not static_raw:
             static_raw = os.environ.get("EDGE_HOSTS", "").strip()
         edge_hosts = parse_edge_hosts(static_raw) if static_raw else []
+        if not edge_hosts:
+            file_hosts = load_edge_hosts_file(DEFAULT_EDGE_HOSTS_FILE)
+            if file_hosts:
+                edge_hosts = file_hosts
+                preserve_edge_order = True
         if not edge_hosts:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
 
@@ -494,6 +502,7 @@ class Config:
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             check_retries=_env_int("CHECK_RETRIES", 1),
             edge_per_node=_env_int("EDGE_PER_NODE", 1, minimum=1),
+            preserve_edge_order=preserve_edge_order,
         )
 
 
@@ -536,6 +545,7 @@ _SSTP_HOST_RE = re.compile(
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _PING_RE = re.compile(r"Ping:\s*<b>\s*(\d+)\s*ms\s*</b>", re.I)
 _SESSIONS_RE = re.compile(r"([\d,]+)\s+sessions", re.I)
+_SPEED_MBPS_RE = re.compile(r"([\d.,]+)\s*Mbps", re.I)
 
 
 def parse_web_html(text: str) -> list[Node]:
@@ -572,6 +582,14 @@ def parse_web_html(text: str) -> list[Node]:
         sess_match = _SESSIONS_RE.search(row_html)
         sessions = int(sess_match.group(1).replace(",", "")) if sess_match else None
 
+        speed_match = _SPEED_MBPS_RE.search(row_html)
+        speed_mbps: float | None = None
+        if speed_match:
+            try:
+                speed_mbps = round(float(speed_match.group(1).replace(",", "")), 1)
+            except ValueError:
+                speed_mbps = None
+
         score: int | None = None
         if cells:
             raw_score = html.unescape(_TAG_RE.sub("", cells[-1])).replace(",", "").strip()
@@ -595,6 +613,7 @@ def parse_web_html(text: str) -> list[Node]:
                 score=score,
                 operator=operator,
                 sessions=sessions,
+                speed_mbps=speed_mbps,
             )
         )
     return nodes
@@ -800,6 +819,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     idx_short = pick("countryshort", default=6)
     idx_ping = pick("ping")
     idx_score = pick("score")
+    idx_speed = pick("speed")
     idx_sessions = pick("numvpnsessions", "sessions")
     idx_operator = pick("operator")
     idx_config = pick("openvpn_configdata_base64")
@@ -837,6 +857,12 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
             except ValueError:
                 return None
 
+        def to_speed_mbps(index: int | None) -> float | None:
+            val = to_int(index)
+            if val is None or val <= 0:
+                return None
+            return round(val / 1_000_000.0, 1)
+
         rows.append(
             {
                 "host": host,
@@ -847,6 +873,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
                 "ping": to_int(idx_ping),
                 "score": to_int(idx_score),
                 "sessions": to_int(idx_sessions),
+                "speed_mbps": to_speed_mbps(idx_speed),
                 "operator": cell(idx_operator),
             }
         )
@@ -877,6 +904,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
             except (TypeError, ValueError):
                 return None
 
+        raw_speed = as_int("speed")
         rows.append(
             {
                 "host": host,
@@ -893,6 +921,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
                 "ping": as_int("ping"),
                 "score": as_int("score"),
                 "sessions": as_int("numvpnsessions") if as_int("numvpnsessions") is not None else as_int("sessions"),
+                "speed_mbps": round(raw_speed / 1_000_000.0, 1) if (raw_speed is not None and raw_speed > 0) else None,
                 "operator": str(server.get("operator") or "").strip(),
             }
         )
@@ -913,6 +942,7 @@ class Node:
     score: int | None = None
     operator: str = ""
     sessions: int | None = None
+    speed_mbps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -924,6 +954,7 @@ class Node:
             "ping": self.ping,
             "score": self.score,
             "sessions": self.sessions,
+            "speed_mbps": self.speed_mbps,
         }
 
 
@@ -964,6 +995,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 score=row.get("score"),
                 operator=str(row.get("operator") or "").strip(),
                 sessions=row.get("sessions"),
+                speed_mbps=row.get("speed_mbps"),
             )
         )
     return nodes
@@ -980,6 +1012,10 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
                 existing.operator = node.operator
             if not existing.ip and node.ip:
                 existing.ip = node.ip
+            if node.speed_mbps is not None and (existing.speed_mbps is None or node.speed_mbps > existing.speed_mbps):
+                existing.speed_mbps = node.speed_mbps
+            if node.sessions is not None and (existing.sessions is None or node.sessions < existing.sessions):
+                existing.sessions = node.sessions
             continue
         by_key[key] = node
         unique.append(node)
@@ -1509,12 +1545,39 @@ def probe_one_edge(
         return endpoint, port, False, None
 
 
-def probe_edge_hosts(endpoints: list[str], timeout: float, check_host: str = "") -> list[str]:
-    """并发探活优选入口，按延迟排序并交替排列 443 与非 443 端口。"""
+def load_edge_hosts_file(path: str) -> list[str]:
+    """读取本机实测生成的 edge_hosts.txt（忽略空行与 # 注释），保持文件顺序并去重。"""
+    if not path or not os.path.isfile(path):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                ep = normalize_endpoint(line)
+                if ep and ep not in seen:
+                    seen.add(ep)
+                    out.append(ep)
+    except OSError:
+        return []
+    return out
+
+
+def probe_edge_hosts(
+    endpoints: list[str],
+    timeout: float,
+    check_host: str = "",
+    preserve_order: bool = False,
+) -> list[str]:
+    """并发探活优选入口；preserve_order=True 时保留国内实测顺序，仅剔除死链。"""
     if not endpoints:
         return []
     alive_443: list[tuple[int, str]] = []
     alive_other: list[tuple[int, str]] = []
+    alive_set: set[str] = set()
     failed: list[str] = []
     workers = min(16, max(1, len(endpoints)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1522,18 +1585,23 @@ def probe_edge_hosts(endpoints: list[str], timeout: float, check_host: str = "")
         for fut in as_completed(futures):
             ep, port, ok, ms = fut.result()
             if ok and ms is not None:
+                alive_set.add(ep)
                 (alive_443 if port == 443 else alive_other).append((ms, ep))
             else:
                 failed.append(ep)
 
-    alive_443.sort(key=lambda x: x[0])
-    alive_other.sort(key=lambda x: x[0])
-    ordered = [ep for _, ep in alive_443] + [ep for _, ep in alive_other]
+    if preserve_order:
+        ordered = [ep for ep in endpoints if ep in alive_set]
+    else:
+        alive_443.sort(key=lambda x: x[0])
+        alive_other.sort(key=lambda x: x[0])
+        ordered = [ep for _, ep in alive_443] + [ep for _, ep in alive_other]
 
     log(
         "EDGE POOL",
         f"真 CF 优选探活: 候选 {len(endpoints)} -> 可用 {len(ordered)} "
-        f"(443端口 {len(alive_443)} / 其他端口 {len(alive_other)})",
+        f"(443端口 {len(alive_443)} / 其他端口 {len(alive_other)}"
+        f"{'，保留国内顺序' if preserve_order else ''})",
     )
     if failed:
         log("EDGE POOL", f"失效/非CF优选入口 ({len(failed)}): {', '.join(sorted(failed))}")
@@ -1571,7 +1639,12 @@ def get_combined_edge_hosts(
     result = combined
     if cfg.probe_edges and not _is_loopback_url(cfg.worker_base):
         worker_host = urlsplit(cfg.worker_base).hostname or ""
-        probed = probe_edge_hosts(combined, cfg.edge_probe_timeout, check_host=worker_host)
+        probed = probe_edge_hosts(
+            combined,
+            cfg.edge_probe_timeout,
+            check_host=worker_host,
+            preserve_order=cfg.preserve_edge_order and added_api == 0,
+        )
         edge_alive = len(probed)
         if probed:
             result = probed
@@ -1609,13 +1682,15 @@ def _display_path(path: str) -> str:
 
 
 def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
-    """排序权重：纯住宅 > 极净(clean>=80/未核验) > 稳节点(streak>=2) > 200ms延迟档位与源站Ping > 负载(sessions) > 443优先。"""
+    """排序权重：纯住宅 > 极净(clean>=80/未核验) > 稳节点(streak>=2) > 200ms延迟档位 > 源站Ping > 高带宽Mbps > 低负载sessions > 443优先。"""
     streak = int(node.get("streak") or 0)
     clean = node.get("clean_score")
     clean_val = int(clean) if isinstance(clean, int) else -1
     is_clean = clean is None or clean_val >= 80
     lat = node.get("latency_ms")
     ping = node.get("ping")
+    speed = node.get("speed_mbps")
+    speed_val = float(speed) if isinstance(speed, (int, float)) else None
     sessions = node.get("sessions")
     return (
         node.get("residential") != "residential",
@@ -1625,9 +1700,12 @@ def _node_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
         (int(lat) // 200) if lat is not None else 0,
         ping is None,
         (int(ping) // 50) if ping is not None else 0,
+        speed_val is None,
+        -(int(speed_val // 50)) if speed_val is not None else 0,
         sessions is None,
-        (int(sessions) // 30) if sessions is not None else 0,
+        (int(sessions) // 25) if sessions is not None else 0,
         int(lat) if lat is not None else 0,
+        -(speed_val or 0.0),
         -clean_val,
         -streak,
         int(node.get("port") or 0) != 443,

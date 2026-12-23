@@ -987,3 +987,35 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), json.dumps({"ok": True}) + "\n")
     assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+def test_speed_mbps_csv_and_sort_prefers_fast_low_session():
+    csv_text = (
+        "*vpn_servers\n"
+        "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64\n"
+        f"vpn-fast,1.1.1.1,100,15,250000000,Japan,JP,12,0,0,0,2weeks,op,,{b64('proto tcp\\nremote 1.1.1.1 443\\n')}\n"
+        f"vpn-slow,2.2.2.2,100,15,20000000,Japan,JP,95,0,0,0,2weeks,op,,{b64('proto tcp\\nremote 2.2.2.2 443\\n')}\n"
+    )
+    rows = vpngate.parse_csv(csv_text)
+    assert rows[0]["speed_mbps"] == 250.0
+    assert rows[1]["speed_mbps"] == 20.0
+    slow = {"residential": "residential", "clean_score": 100, "streak": 3, "latency_ms": 2200, "ping": 15, "speed_mbps": 20.0, "sessions": 95, "port": 443}
+    fast = {"residential": "residential", "clean_score": 100, "streak": 3, "latency_ms": 2300, "ping": 15, "speed_mbps": 250.0, "sessions": 12, "port": 443}
+    assert sorted([slow, fast], key=vpngate._node_sort_key)[0] is fast
+
+
+def test_load_edge_hosts_file_and_preserve_order(tmp_path, monkeypatch):
+    f = tmp_path / "edge_hosts.txt"
+    f.write_text("# comment\nsecond.example.com:443  # NRT 70ms\nfirst.example.com:443\ndead.example.com:443\n", encoding="utf-8")
+    loaded = vpngate.load_edge_hosts_file(str(f))
+    assert loaded == ["second.example.com:443", "first.example.com:443", "dead.example.com:443"]
+
+    def fake_probe(ep, timeout, check_host=""):
+        return {
+            "second.example.com:443": ("second.example.com:443", 443, True, 200),
+            "first.example.com:443": ("first.example.com:443", 443, True, 30),
+            "dead.example.com:443": ("dead.example.com:443", 443, False, None),
+        }[ep]
+
+    monkeypatch.setattr(vpngate, "probe_one_edge", fake_probe)
+    assert vpngate.probe_edge_hosts(loaded, 1.0, preserve_order=True) == ["second.example.com:443", "first.example.com:443"]
