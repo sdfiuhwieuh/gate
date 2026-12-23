@@ -78,8 +78,8 @@ DEFAULT_LOCAL_CHECK_SCRIPT = os.path.join(REPO_DIR, "sstp_check.mjs")
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
 
-# 默认只收低延迟东亚住宅节点；可通过 INCLUDE_COUNTRIES=ALL 放开全部国家
-DEFAULT_INCLUDE_COUNTRIES = "JP,KR,HK,SG,TW"
+# 默认放开全部国家（可通过 INCLUDE_COUNTRIES 环境变量按需收紧）
+DEFAULT_INCLUDE_COUNTRIES = ""
 
 # 静态优选入口池（仅 443 端口、剔除国内易阻断/高风控第三方域名，降低测速红一片概率；运行前自动探活排序）
 DEFAULT_EDGE_HOSTS = [
