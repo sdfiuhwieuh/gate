@@ -1,9 +1,8 @@
-# 由 probe_edges.py 于 2026-12-23 14:57 本机实测生成（保留顺序，gate Actions 仅探活不重排）
-img.856518.xyz:443  # SIN 137ms
-cf.vvhan.com:443  # SIN 144ms
-www.shopify.com:443  # SIN 145ms
-cdns.doon.eu.org:443  # SIN 146ms
-www.dbs.com.sg:443  # SIN 151ms
-www.wto.org:443  # SIN 152ms
-cf.nyanya.moe:443  # NRT 153ms
-cf.468123.xyz:443  # SIN 154ms
+# 纯 NRT（东京 172.64.229.x）零丢包入口池（2026-12-23 实测 5/5 在线，日本 93-103ms / 美国 216ms / 韩国 371ms / 俄罗斯 764ms，全面优于 SIN）
+img.856518.xyz:443  # NRT 172.64.229.66 (tcp 68ms)
+cf.nyanya.moe:443  # NRT 172.64.229.217 (tcp 89ms)
+cf.877774.xyz:443  # NRT 172.64.229.174 (tcp 71ms)
+cdn.ctn32.us.kg:443  # NRT 172.64.229.66 (tcp 75ms)
+cdn.204910.best:443  # NRT 172.64.229.66 (tcp 76ms)
+saas.sin.fan:443  # NRT 172.64.229.66 (tcp 88ms)
+auto.dolby.dpdns.org:443  # NRT 172.64.229.66 (tcp 88ms)
