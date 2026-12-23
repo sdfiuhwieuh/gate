@@ -527,7 +527,19 @@ def test_build_nodes_text_uses_entry_ip_fallback_and_numbers_multiple_ports():
 def test_default_edge_hosts_uses_clean_443_only():
     assert all(not h.startswith("[") for h in vpngate.DEFAULT_EDGE_HOSTS)
     assert all(h.endswith(":443") for h in vpngate.DEFAULT_EDGE_HOSTS)
-    blocked = ("openai.com", "mfa.gov.ua", "ahrefs.com", "bbs.alipansou.com", "cmcc.vvvv.ee")
+    blocked = (
+        "openai.com",
+        "mfa.gov.ua",
+        "ahrefs.com",
+        "bbs.alipansou.com",
+        "cmcc.vvvv.ee",
+        "cloudflare-cn.com",
+        "icook.hk",
+        "icook.tw",
+        "time.is",
+        "ip.sb",
+        "cf.0sm.com",
+    )
     assert all(not any(b in h for b in blocked) for h in vpngate.DEFAULT_EDGE_HOSTS)
 
 
