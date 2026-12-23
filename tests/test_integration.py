@@ -166,6 +166,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("CHECK_RETRIES", "0")
     monkeypatch.setenv("EDGE_PER_NODE", "1")
     monkeypatch.setenv("INCLUDE_COUNTRIES", "ALL")
+    monkeypatch.setenv("MAX_RESIDENTIAL_PER_COUNTRY", "0")
     monkeypatch.setenv("MIN_PREV_KEEP_RATIO", "0")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
     monkeypatch.setenv("CHECK_TIMEOUT", "5")

@@ -895,7 +895,7 @@ def test_config_load_defaults_steady_clean_and_local_mode(monkeypatch):
     assert cfg.min_clean_score == 80
     assert cfg.min_streak == 2
     assert cfg.max_latency_ms == 3500
-    assert cfg.max_residential_per_country == 0
+    assert cfg.max_residential_per_country == 5
     assert cfg.include_countries == ("JP", "KR", "HK", "SG", "TW")
     assert cfg.optimal_api == ""
     assert cfg.retry_443 is True

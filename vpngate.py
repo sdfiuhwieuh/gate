@@ -485,7 +485,7 @@ class Config:
             nodes_url=nodes_url,
             prev_data_url=derive_prev_data_url(nodes_url),
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
-            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 0),
+            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 5),
             include_countries=include_countries,
             check_mode=check_mode,
             ip_api_url=os.environ.get("IP_API_URL", DEFAULT_IP_API_URL).strip(),

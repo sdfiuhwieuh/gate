@@ -88,7 +88,7 @@ jobs:
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           MIN_SUCCESS_RATIO: '0'
           INCLUDE_COUNTRIES: ${{ vars.INCLUDE_COUNTRIES || 'JP,KR,HK,SG,TW' }}
-          MAX_RESIDENTIAL_PER_COUNTRY: ${{ vars.MAX_RESIDENTIAL_PER_COUNTRY || '0' }}
+          MAX_RESIDENTIAL_PER_COUNTRY: ${{ vars.MAX_RESIDENTIAL_PER_COUNTRY || '5' }}
           MAX_LATENCY_MS: ${{ vars.MAX_LATENCY_MS || '3500' }}
           MIN_CLEAN_SCORE: ${{ vars.MIN_CLEAN_SCORE || '80' }}
           MIN_STREAK: ${{ vars.MIN_STREAK || '2' }}
